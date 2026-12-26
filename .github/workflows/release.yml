@@ -50,10 +50,14 @@ jobs:
       - name: Build Rockbox
         run: |
           git config --global --add safe.directory '*'
+          export SOURCE_DATE_EPOCH=$(git -C src log -1 --format=%ct)
           mkdir build && cd build
           ../src/tools/configure --target=samsungypr0n --type=n --ram=64 --compiler-prefix=arm-linux-gnueabi- < /dev/null
           make -j"$(nproc)" && make fullzip
       - name: Build the start menu
+        # The version text in the tested menu: without it the bytes differ, see pack.sh
+        env:
+          VERSION: '-261226'
         run: sh src-menu/utils/ypr0tools/startmenu/build.sh "$PWD/build-menu"
       - name: Pack and check
         env:
