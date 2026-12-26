@@ -48,7 +48,8 @@ Charging is slow (about 50 mA) while this version runs. Charge in LightROM.
 - A hardware watchdog restarts the player if it hangs.
 
 ## Build it yourself
-You need `arm-linux-gnueabi-gcc`, `make`, `perl` and `zip`. In an empty folder:
+You need `arm-linux-gnueabi-gcc` and `-g++` (12.2, as in Debian 12), `make`, `perl` and `zip`. GitHub builds the
+release the same way, see `.github/workflows/release.yml`. In an empty folder:
 
     /path/to/this/repo/tools/configure --target=samsungypr0n --type=n --ram=64 --compiler-prefix=arm-linux-gnueabi-
     make && make zip
