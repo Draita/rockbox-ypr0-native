@@ -174,7 +174,10 @@ static int browser(void* param)
         break;
 #ifdef HAVE_TAGCACHE
         case GO_TO_DBBROWSER:
-            if (!tagcache_is_usable())
+            /* If it can't be built don't offer to */
+            if (!tagcache_is_usable() && !tagcache_can_build())
+                splash(HZ*2, ID2P(LANG_TAGCACHE_BUSY));
+            else if (!tagcache_is_usable())
             {
                 bool reinit_attempted = false;
 
@@ -186,6 +189,14 @@ static int browser(void* param)
                     /* Allow user to exit */
                     if (action_userabort(HZ/2))
                         break;
+#ifdef HAVE_GUARDED_WRITES
+                    /* One that was left alone, don't offer to start another */
+                    if (tagcache_is_modifying())
+                    {
+                        tagcache_splash_build(false, true, false);
+                        continue;
+                    }
+#endif
 
                     /* Maybe just needs to reboot due to delayed commit */
                     if (stat->commit_delayed)
@@ -315,7 +326,11 @@ static int wpsscrn(void* param)
             ret_val = gui_wps_show();
         }
     }
+#ifdef HAVE_READONLY_STORAGE
+    else if (!playlist_control_exists())
+#else
     else if (!file_exists(PLAYLIST_CONTROL_FILE))
+#endif
         splash(HZ*2, ID2P(LANG_NOTHING_TO_RESUME));
     else if (yesno_pop(ID2P(LANG_REPLAY_FINISHED_PLAYLIST)) &&
              playlist_resume() != -1)

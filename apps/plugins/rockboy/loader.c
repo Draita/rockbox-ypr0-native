@@ -1,3 +1,4 @@
+#include <errno.h>
 #include "rockmacros.h"
 #include "defs.h"
 #include "regs.h"
@@ -8,6 +9,7 @@
 #include "save.h"
 #include "sound.h"
 #include "loader.h"
+#include "lib/helper.h"
 
 /* From http://www.semis.demon.co.uk/Gameboy/Gbspec.txt (4/17/2007)
  * Cartridge type:
@@ -290,7 +292,9 @@ void sn_load(void)
 
 void cleanup(void)
 {
-    sram_save();
+    if (sram_save() < 0 && mbc.batt && ram.loaded && mbc.ramsize &&
+        errno != EROFS) /* else the core has said so */
+        rb->splash(HZ*2, "Could not save the game");
     rtc_save();
     /* IDEA - if error, write emergency savestate..? */
 }
@@ -313,4 +317,6 @@ void loader_init(const char *s)
     
     sram_load();
     rtc_load();
+    if (mbc.batt)
+        warn_no_saves();
 }

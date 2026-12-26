@@ -39,7 +39,7 @@ struct battery_tables_t {
 #define BATTERY_LEVELS_DEFAULT ROCKBOX_DIR"/battery_levels.default"
 #define BATTERY_LEVELS_USER    ROCKBOX_DIR"/battery_levels.cfg"
 
-#define BATTERY_LOG HOME_DIR "/battery_bench.txt"
+#define BATTERY_LOG SAVE_DIR "/battery_bench.txt"
 #define BUF_SIZE 16000
 
 #define EV_EXIT 1337
@@ -721,14 +721,19 @@ enum plugin_status plugin_start(const void* parameter)
         }
         else
         {
-            rb->splash(HZ / 2, "Cannot create file!");
-            return PLUGIN_ERROR;
+            rb->splash(HZ * 2, "Cannot create file!");
+            return PLUGIN_OK;
         }
     }
     else
     {
         rb->close(fd);
-        fd = rb->open(BATTERY_LOG, O_RDWR | O_APPEND);
+        fd = rb->open(BATTERY_LOG, O_WRONLY | O_APPEND);
+        if (fd < 0)
+        {
+            rb->splash(HZ*2, "Can't write to " BATTERY_LOG);
+            return PLUGIN_OK;
+        }
         rb->fdprintf(fd, "\n# --File already present. Resuming Benchmark--\n");
         rb->fdprintf(fd,
             "# Battery bench run for %s version %s\n\n"

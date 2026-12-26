@@ -236,9 +236,24 @@ int rbfs_mkdir(const char *path)
 {
     DEBUGF("mkdir(path=\"%s\")\n", path);
 
+#if defined(HAVE_READONLY_STORAGE) && !defined(HAVE_GUARDED_WRITES)
+    FILE_ERROR_RETURN(EROFS, -1);
+#endif
     int rc;
 
     file_internal_lock_WRITER();
+
+#ifdef HAVE_GUARDED_WRITES
+    if (CHECK_WRITABLE_PATH(path) < 0)
+    {
+        /* the database asks for the folder it is in, and goes on if that is
+         * there */
+        if (test_stream_exists_internal(path, FF_DIR) > 0)
+            errno = EEXIST;
+        file_internal_unlock_WRITER();
+        return -1;
+    }
+#endif
 
     struct filestr_base stream;
     struct path_component_info compinfo;
@@ -273,6 +288,9 @@ int rbfs_rmdir(const char *name)
 {
     DEBUGF("rmdir(name=\"%s\")\n", name);
 
+#if defined(HAVE_READONLY_STORAGE) && !defined(HAVE_GUARDED_WRITES)
+    FILE_ERROR_RETURN(EROFS, -1);
+#endif
     if (name)
     {
         /* path may not end with "." */
@@ -286,7 +304,9 @@ int rbfs_rmdir(const char *name)
     }
 
     file_internal_lock_WRITER();
-    int rc = remove_stream_internal(name, NULL, FF_DIR);
+    int rc = CHECK_WRITABLE_PATH(name);
+    if (rc == 0)
+        rc = remove_stream_internal(name, NULL, FF_DIR);
     file_internal_unlock_WRITER();
     return rc;
 }

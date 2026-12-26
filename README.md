@@ -1,63 +1,68 @@
-# Current Rockbox for the Samsung YP-R0, with speed changes and gpSP
+# Rockbox for the Samsung YP-R0, without Linux (experimental)
 
-Unofficial copy of [Rockbox](https://www.rockbox.org), based on `cd7a6c107f` (24 December 2026).
-It is not made or supported by the Rockbox project.
+[Rockbox](https://www.rockbox.org) running directly on the Samsung YP-R0's hardware, started before
+Linux by a small start menu. LightROM stays on the player and can still be started.
 
-**Starts on a real YP-R0 with LightROM 4.6.** Music, Doom, gpSP and waking the screen were tested
-on a PC, running the player's program in an emulator. How well they run on the player itself, and
-how long the battery lasts, hasn't been measured yet.
+**Experimental, and tested on one single player.** Installing changes the part of the flash that holds
+the Linux kernel. A failed flash can leave a player that doesn't start, and nobody here has tested how
+to recover such a player. Use it at your own risk.
 
-## What is different from Rockbox
-| Change | Effect |
+This is an unofficial copy of Rockbox, based on `cd7a6c107f` (24 December 2026). It is not made or
+supported by the Rockbox project, Samsung or the makers of LightROM.
+
+- **[Install guide](INSTALL.md)**: what you need, installing step by step, the buttons, the way back
+- **[Release notes](RELEASE-NOTES.md)**: what works and what doesn't
+- **[Design and safety rules](docs/YPR0-NATIVE.md)**: for developers
+
+The version for the player's own Linux is at [rockbox-ypr0](https://github.com/Draita/rockbox-ypr0).
+
+## How it starts
+| What you do | What starts |
 |---|---|
-| One lasting thread for the kernel tick | No longer creates 100 threads a second; less processor work with the screen off |
-| Buttons are read less often while the screen is off | Fewer system calls |
-| No needless waits at startup | Rockbox itself starts in about 1.1 seconds on the player; Linux takes about 7 seconds before that |
-| Fonts that are already loaded are not loaded again | Fixes a bug in Rockbox |
-| Theme pictures are read in large pieces | Faster startup |
-| Startup times are written to `.rockbox/boot_times.txt` | To find what is slow on the real player |
-| Plugins get 16 MB of memory instead of 1 MB | Reserved when the first plugin needs it and given back afterwards. As a fixed 16 MB array Linux refused to start Rockbox |
-| Fewer wake-ups while the screen is off | About 10% less processor time during music, 16% when paused, 34% when idle (measured in the emulator) |
-| Panics and crashes are printed to stderr, with an error code | A panic stays on the screen for 5 seconds, so that a failed start can be explained |
-| Doom fixes | Missing episode 4 menu picture; sprite crash on 64-bit builds |
-| gpSP | Plays Game Boy Advance games (`.gba`). Speed on the player is unknown |
+| Press Power briefly | Rockbox without Linux, from the SD card |
+| Hold the middle button from the start | The start menu |
+| Hold Power for about 4 seconds, or plug in the cable | LightROM |
 
-Parts of this, including the gpSP port, were written with Claude Code.
+If Rockbox doesn't start properly, the start menu opens at the next start. If the menu is damaged,
+LightROM starts.
 
-## Install
-The player needs LightROM or another way to start Rockbox. Nothing is flashed.
+## What works
+| | On the real player | In the emulator |
+|---|---|---|
+| Installing, start menu, starting Rockbox | yes | yes |
+| Playing music | yes, an earlier build | yes |
+| Writing to the SD card | the test write at the start | yes |
+| Playlists, music database, Doom | not confirmed for this build | yes |
+| Other plugins, radio | not confirmed | partly |
+| USB disk mode | not in this version | no |
+| Sleep mode | **doesn't work yet**, off by default | yes |
 
-1. Connect the player and copy its whole `.rockbox` folder (it may be hidden) to your computer.
-   To go back, put that copy back.
-2. Unpack a current Rockbox build for the Samsung YP-R0 from
-   [rockbox.org](https://download.rockbox.org/daily/samsungypr0/rockbox-samsungypr0.zip) onto the player.
-3. Copy the contents of `install/.rockbox` from here over it.
+Charging is slow (about 50 mA) while this version runs. Charge in LightROM.
 
-The files here belong together with a build that has plugin API 287. If plugins say they are
-for another version, build everything yourself.
-
-Coming from the 2016 build: in `config.cfg`, change `skip length: 2min` to `skip length: 120`.
-
-Games are not included.
-
-### Buttons in gpSP
-| Button | Action |
-|---|---|
-| Menu / Back | A / B |
-| Middle | Start |
-| User + Middle | Select |
-| User + Back / User + Menu | L / R |
-| Power | Options, save states |
+## Safety
+- The code has no driver for the internal flash and never writes to it. Only Samsung's own updater
+  does that, when you install.
+- Samsung's bootloader is not changed.
+- Nothing is written to the SD card unless you put an empty file `/.rocknative/allow-writes` on it.
+  Then the card's file system is checked first at every start. Make a copy of your music before that.
+- A hardware watchdog restarts the player if it hangs.
 
 ## Build it yourself
-With an ARM Linux toolchain for the YP-R0 on your `PATH`, in an empty folder:
+You need `arm-linux-gnueabi-gcc`, `make`, `perl` and `zip`. In an empty folder:
 
-    /path/to/this/repo/tools/configure --target=samsungypr0 --type=n --ram=24
-    make
+    /path/to/this/repo/tools/configure --target=samsungypr0n --type=n --ram=64 --compiler-prefix=arm-linux-gnueabi-
+    make && make zip
 
-gpSP is skipped if the toolchain has no C++ compiler.
+The start menu: `utils/ypr0tools/startmenu/build.sh <empty folder>` makes `menu.bin`.
+The menu that was tested on the player is the one on the branch `start-menu-0.1`. The one on `main` is
+newer and has only been built, not flashed.
+The flash file, from **your own** LightROM 4.6 file:
+
+    python3 utils/ypr0tools/startmenu/make-rom.py path/to/R0.ROM --menu <that folder>/menu.bin
+
+No file from Samsung or LightROM is in this repository. Music, games and Doom WADs aren't either.
 
 ## License
 Rockbox is free software under the GNU GPL, version 2 or later, see `docs/COPYING`.
 gpSP is under the GPL, version 2, see `apps/plugins/gpsp/core/COPYING`.
-The source of the files in `install` is this branch.
+Much of this was written with Claude Code.

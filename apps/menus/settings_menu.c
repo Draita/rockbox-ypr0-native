@@ -124,8 +124,18 @@ int mask = global_settings.bt_selective_softlock_actions_mask;
 /*    TAGCACHE MENU                */
 #ifdef HAVE_TAGCACHE
 
+/* If the database can't be built or updated: say so, don't ask */
+static bool tagcache_check_writable(void)
+{
+    if (!tagcache_can_build())
+        splash(HZ*2, "The card is read-only");
+    return tagcache_can_build();
+}
+
 static void tagcache_rebuild_with_splash(void)
 {
+    if (!tagcache_check_writable())
+        return;
     static const char *lines[] = {ID2P(LANG_TAGCACHE_FORCE_UPDATE)};
     static const struct text_message message = {lines, 1};
     if (gui_syncyesno_run(&message, NULL, NULL) == YESNO_YES)
@@ -136,6 +146,8 @@ static void tagcache_rebuild_with_splash(void)
 
 static void tagcache_update_with_splash(void)
 {
+    if (!tagcache_check_writable())
+        return;
     static const char *lines[] = {ID2P(LANG_TAGCACHE_UPDATE)};
     static const struct text_message message = {lines, 1};
     if (gui_syncyesno_run(&message, NULL, NULL) == YESNO_YES)
@@ -146,7 +158,8 @@ static void tagcache_update_with_splash(void)
 
 static int dirs_to_scan(void)
 {
-    if(plugin_load(VIEWERS_DIR"/db_folder_select.rock", NULL) > PLUGIN_OK)
+    if(plugin_load(VIEWERS_DIR"/db_folder_select.rock", NULL) > PLUGIN_OK &&
+        tagcache_can_build())
     {
         static const char *lines[] = {ID2P(LANG_TAGCACHE_BUSY),
                                       ID2P(LANG_TAGCACHE_FORCE_UPDATE)};
@@ -440,8 +453,15 @@ MAKE_MENU(usb_menu, ID2P(LANG_USB_MENU), 0, Icon_NOICON,
 #endif
          );
 
+#ifdef HAVE_SUSPEND
+MENUITEM_SETTING(sleep_on_power, &global_settings.sleep_on_power, NULL);
+#endif
+
 MAKE_MENU(system_menu, ID2P(LANG_SYSTEM),
           0, Icon_System_menu,
+#ifdef HAVE_SUSPEND
+            &sleep_on_power,
+#endif
 #if (BATTERY_CAPACITY_INC > 0) || defined(HAVE_USB_CHARGING_ENABLE)
             &battery_menu,
 #endif
@@ -633,7 +653,7 @@ static int autoresume_callback(int action,
 
     if (action == ACTION_EXIT_MENUITEM  /* on exit */
         && global_settings.autoresume_enable
-        && !tagcache_is_usable())
+        && !tagcache_is_usable() && tagcache_can_build())
     {
         static const char *lines[] = {ID2P(LANG_TAGCACHE_BUSY),
                                       ID2P(LANG_TAGCACHE_FORCE_UPDATE)};

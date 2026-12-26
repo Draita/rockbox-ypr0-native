@@ -393,7 +393,18 @@ static void init_tagcache(void)
     long talked_tick = 0;
 #endif
     tagcache_init();
+#ifdef HAVE_GUARDED_WRITES
+    /* Looking for files can take long as well */
+    clear = tagcache_splash_build(false, false, false);
+    if (tagcache_gave_up())
+    {
+        splash(HZ*5, "Building the music database was cut off twice. "
+                     "To try again: Settings, General Settings, Database");
+        clear = true;
+    }
+#else
     clear = tagcache_splash_build(true, false, false);
+#endif
     tagtree_init();
 
     if (clear)
@@ -503,6 +514,81 @@ static void init(void)
 #else /* ! (CONFIG_PLATFORM & PLATFORM_HOSTED) */
 
 #include "errno.h"
+#ifdef SAMSUNG_YPR0N
+#include "ascodec-target.h"
+#include "crash-ypr0n.h"
+#endif
+
+#ifdef HAVE_GUARDED_WRITES
+#include "guarded_writes.h"
+#include "sd-target.h"
+
+void sdguard_progress(void)
+{
+    static int count;
+    wdt_feed();
+    if (++count % 16 == 0)
+        yield();
+}
+
+void sdguard_stopped(void)
+{
+    /* This can be any thread, the screen belongs to another */
+    button_queue_post(SYS_WRITES_OFF, (intptr_t)sdguard_stop_reason());
+}
+
+/* Saving is for those who ask for it, on a card without any errors */
+static void INIT_ATTR allow_writes(void)
+{
+    if (!file_exists(ROCKBOX_DIR "/allow-writes"))
+        return;
+
+    lcd_clear_display();
+    lcd_puts(0, 1, "Checking the card...");
+    lcd_update();
+
+    const char *why = sdguard_start();
+    if (why)
+    {
+        lcd_clear_display();
+        lcd_puts(0, 1, "Settings can't be saved:");
+        lcd_puts(0, 2, why);
+        lcd_puts(0, 4, "Music plays as usual.");
+        for (int i = 0, line = 6; i < SD_WRITE_WAYS; i++)
+        {
+            char text[60];
+            if (sd_ypr0n_write_trouble(i, text, sizeof(text)))
+                lcd_puts(0, line++, text);
+        }
+        lcd_update();
+        for (int i = 0; i < 20; i++)    /* long enough for a photo */
+        {
+            sdguard_progress();
+            sleep(HZ);
+        }
+    }
+    else if (!fat_guard_started())
+        sdguard_stop("the card is not what it seemed");
+    else
+    {
+        /* what didn't work, for who looks into it */
+        int fd = -1;
+        for (int i = 0; i < SD_WRITE_WAYS; i++)
+        {
+            char text[60];
+            if (!sd_ypr0n_write_trouble(i, text, sizeof(text)))
+                continue;
+            if (fd < 0)
+                fd = open(ROCKBOX_DIR "/sd-write.txt",
+                          O_WRONLY | O_CREAT | O_TRUNC, 0666);
+            if (fd >= 0)
+                fdprintf(fd, "%s\n", text);
+        }
+        if (fd >= 0)
+            close(fd);
+    }
+}
+#endif /* HAVE_GUARDED_WRITES */
 
 static void init(void) INIT_ATTR;
 static void init(void)
@@ -513,6 +599,9 @@ static void init(void)
     system_init();
     core_allocator_init();
     kernel_init();
+#ifdef SAMSUNG_YPR0N
+    wdt_set_main();
+#endif
 
 #if defined(HAVE_BOOTDATA) && !defined(BOOTLOADER)
     verify_boot_data();
@@ -552,6 +641,22 @@ static void init(void)
     FOR_NB_SCREENS(i)
         global_status.font_id[i] = FONT_SYSFIXED;
     font_init();
+
+#ifdef SAMSUNG_YPR0N
+    /* Then the battery can't be read either, and nothing would switch the
+     * player off before it is empty */
+    if (!pmu_identified())
+    {
+        lcd_clear_display();
+        lcd_puts(0, 1, "Power chip not recognised.");
+        lcd_puts(0, 2, "The battery can't be checked,");
+        lcd_puts(0, 3, "so Rockbox doesn't start.");
+        lcd_puts(0, 5, "Restarting in 10 seconds");
+        lcd_update();
+        sleep(HZ*10);
+        system_reboot();
+    }
+#endif
 
     settings_reset();
 
@@ -737,6 +842,13 @@ static void init(void)
 
     pcm_init();
     dsp_init();
+
+#ifdef HAVE_GUARDED_WRITES
+    allow_writes();
+#endif
+#ifdef SAMSUNG_YPR0N
+    crash_report();     /* if the last run ended in one */
+#endif
 
     CHART(">settings_load");
     settings_load();

@@ -194,6 +194,9 @@ void tagcache_update_numeric(int idx_id, int tag, long data);
 struct tagcache_stat* tagcache_get_stat(void);
 int tagcache_get_commit_step(void);
 bool tagcache_prepare_shutdown(void);
+#ifdef HAVE_SUSPEND
+bool tagcache_prepare_suspend(int timeout);
+#endif
 void tagcache_shutdown(void);
 void tagcache_remove_statefile(void);
 
@@ -213,6 +216,11 @@ bool tagcache_is_usable(void);
 bool tagcache_is_modifying(void);
 void tagcache_start_scan(void);
 void tagcache_stop_scan(void);
+/* Two builds in a row were cut off, and it doesn't start another by itself.
+ * True only at the first start after that. */
+bool tagcache_gave_up(void);
+/* If not, a database that is there can still be used */
+bool tagcache_can_build(void);
 bool tagcache_update(void);
 bool tagcache_rebuild(void);
 int tagcache_get_max_commit_step(void);

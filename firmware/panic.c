@@ -30,7 +30,15 @@
 #include "power.h"
 #include "system.h"
 #include "logf.h"
+#include "guarded_writes.h"
 #include "rbversion.h"
+#ifdef SAMSUNG_YPR0N
+#include "console-ypr0n.h"
+#include "gpio-imx37.h"
+#ifndef BOOTLOADER
+#include "crash-ypr0n.h"
+#endif
+#endif
 
 #ifdef HAVE_RB_BACKTRACE
 #include "gcc_extensions.h"
@@ -81,6 +89,10 @@ void panicf( const char *fmt, ...)
 #endif
     va_list ap;
 
+#ifdef HAVE_GUARDED_WRITES
+    sdguard_kill();     /* nothing goes to the card from here on */
+#endif
+
 #if (CONFIG_PLATFORM & PLATFORM_NATIVE)
     /* Disable interrupts */
 #if defined(CPU_ARM_CLASSIC)
@@ -96,6 +108,21 @@ void panicf( const char *fmt, ...)
 
 #ifdef SAMSUNG_YPR0
     fprintf(stderr, "PANIC: %s\n", panic_buf);
+#endif
+#ifdef SAMSUNG_YPR0N
+    /* Also goes to the RAM log, for when the screen can't show it */
+    con_printf("*PANIC* %s\n", panic_buf);
+    gpio_mute(true);
+    gpio_radio_off();
+#ifdef BOOTLOADER
+    system_exception_wait();
+    system_reboot();
+#else
+    unsigned long cpsr;
+    asm volatile ("mrs %0, cpsr" : "=r"(cpsr));
+    crash_thread(cpsr);
+    crash_trace((uintptr_t)__builtin_frame_address(0));
+#endif
 #endif
 
     lcd_set_viewport(NULL);

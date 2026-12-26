@@ -289,6 +289,12 @@ typedef struct
   void platform_cache_sync(void *baseaddr, void *endptr) {
     ctr_flush_invalidate_cache();
   }
+#elif defined(ROCKBOX_NATIVE)
+  extern void gpsp_cache_sync(void);
+  extern void gpsp_bad_jump(u32 pc);
+  void platform_cache_sync(void *baseaddr, void *endptr) {
+    gpsp_cache_sync();
+  }
 #elif defined(ARM_ARCH) || defined(ARM64_ARCH)
   void platform_cache_sync(void *baseaddr, void *endptr) {
     __clear_cache(baseaddr, endptr);
@@ -303,6 +309,11 @@ typedef struct
 #endif
 
 void translate_icache_sync() {
+#ifdef ROCKBOX_NATIVE
+    // One call does the whole cache, so not once for each of the two
+    if (last_rom_translation_ptr < rom_translation_ptr)
+        last_ram_translation_ptr = ram_translation_ptr;
+#endif
     // Cache emitted code can only grow
     if (last_rom_translation_ptr < rom_translation_ptr) {
         platform_cache_sync(last_rom_translation_ptr, rom_translation_ptr);
@@ -2650,6 +2661,14 @@ static bool defer_external_exit(u8 *branch_source, u32 branch_target,
    queue its exits. Entries must be popped before looking up their target
    since the lookup can grow (and thus move) the worklist. */
 
+#ifdef ROCKBOX_NATIVE
+/* Where branches to an address without code go, instead of to ~0 */
+static void wild_branch(void)
+{
+  gpsp_bad_jump(reg[REG_PC]);
+}
+#endif
+
 static bool process_deferred_exits(void)
 {
   while(deferred_exit_count)
@@ -2673,6 +2692,10 @@ static bool process_deferred_exits(void)
 
     if(!translation_target)
       return false;
+#ifdef ROCKBOX_NATIVE
+    if(translation_target == (u8 *)(~0))
+      translation_target = (u8 *)wild_branch;
+#endif
 
     generate_branch_patch_unconditional(branch_source, translation_target);
   }
@@ -2815,6 +2838,8 @@ u8 function_cc *block_lookup_address_arm(u32 pc)
   jit_write_enable();
   for (i = 0; i < 4; i++) {
     u8 *ret = block_lookup_translate_arm(pc);
+    if (ret == (u8 *)(~0)) /* about to run it: a bad jump as well */
+      break;
     if (ret) {
       translate_icache_sync();
       jit_exec_enable();
@@ -2823,6 +2848,9 @@ u8 function_cc *block_lookup_address_arm(u32 pc)
   }
   jit_exec_enable();
 
+#ifdef ROCKBOX_NATIVE
+  gpsp_bad_jump(pc);
+#endif
   printf("bad jump %x (%x)\n", pc, reg[REG_PC]);
   fflush(stdout);
   return NULL;
@@ -2835,6 +2863,8 @@ u8 function_cc *block_lookup_address_thumb(u32 pc)
   jit_write_enable();
   for (i = 0; i < 4; i++) {
     u8 *ret = block_lookup_translate_thumb(pc);
+    if (ret == (u8 *)(~0)) /* about to run it: a bad jump as well */
+      break;
     if (ret) {
       translate_icache_sync();
       jit_exec_enable();
@@ -2842,6 +2872,9 @@ u8 function_cc *block_lookup_address_thumb(u32 pc)
     }
   }
   jit_exec_enable();
+#ifdef ROCKBOX_NATIVE
+  gpsp_bad_jump(pc);
+#endif
   printf("bad jump %x (%x)\n", pc, reg[REG_PC]);
   fflush(stdout);
   return NULL;

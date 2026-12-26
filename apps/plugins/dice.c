@@ -19,6 +19,7 @@
  ****************************************************************************/
 
 #include "plugin.h"
+#include "lib/pluginlib_exit.h"
 #include "lib/pluginlib_actions.h"
 #include "lib/configfile.h"
 #include "lib/playback_control.h"
@@ -109,6 +110,9 @@ enum plugin_status plugin_start(const void* parameter) {
                 break;
             case DICE_QUIT:
                 return PLUGIN_OK;
+            default:
+                exit_on_usb(action);
+                break;
         }
     }
 }
