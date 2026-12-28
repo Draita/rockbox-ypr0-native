@@ -14,7 +14,7 @@ supported by the Rockbox project, Samsung or the makers of LightROM.
 - **[Release notes](RELEASE-NOTES.md)**: what works and what doesn't
 - **[Design and safety rules](docs/YPR0-NATIVE.md)**: for developers
 
-**Download: [release 0.2](https://github.com/Draita/rockbox-ypr0/releases/tag/v0.2-experimental)**, in the repository rockbox-ypr0.
+**Download: [release 0.2](https://github.com/Draita/rockbox-ypr0-native/releases/tag/v0.2-experimental).**
 The code here is the source of that release.
 
 The version for the player's own Linux is at [rockbox-ypr0](https://github.com/Draita/rockbox-ypr0).

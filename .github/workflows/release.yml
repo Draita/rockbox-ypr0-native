@@ -1,6 +1,5 @@
 # Builds the release zip from the source in this repository.
 #   Actions > Release > Run workflow: builds; with a version it also makes a draft release
-#   push a tag v...: the same, for that tag
 # A release is always a draft: a person reads it and publishes it.
 name: Release
 on:
@@ -10,8 +9,6 @@ on:
         description: 'Version for a draft release, like 0.2-experimental. Empty: only build'
         required: false
         default: ''
-  push:
-    tags: ['v*']
 permissions:
   contents: read
 concurrency:
@@ -53,7 +50,8 @@ jobs:
           export SOURCE_DATE_EPOCH=$(git -C src log -1 --format=%ct)
           mkdir build && cd build
           ../src/tools/configure --target=samsungypr0n --type=n --ram=64 --compiler-prefix=arm-linux-gnueabi- < /dev/null
-          make -j"$(nproc)" && make fullzip
+          D="-DYPR0N_USB -DYPR0N_USB_AUDIO -DYPR0N_DEEPSLEEP -DPCM_YPR0N_SDMA -DYPR0N_CPUFREQ -DYPR0N_IDLE_WFI_SAFE -DYPR0N_BUILD=28"
+          make -j"$(nproc)" EXTRA_DEFINES="$D" && make EXTRA_DEFINES="$D" fullzip
       - name: Build the start menu
         # The version text in the tested menu: without it the bytes differ, see pack.sh
         env:
