@@ -50,6 +50,9 @@
 #include "usb_audio.h"
 #include "usb_audio_def.h" // DEBUG
 #endif
+#ifdef YPR0N_USB_AUDIO
+#include "ramlog.h"
+#endif
 
 #ifdef USB_ENABLE_IAP
 #include "usb_iap.h"
@@ -67,6 +70,8 @@
 
 #if defined(IPOD_ARCH) && defined(CPU_PP)
 // no need to include anything
+#elif defined(YPR0N_USB_HW)
+/* no serial number */
 #elif defined(HAVE_AS3514)
 #include "ascodec.h"
 #include "as3514.h"
@@ -345,6 +350,12 @@ static void set_serial_descriptor(void)
     }
     usb_string_iSerial.bLength = 52;
 }
+#elif defined(YPR0N_USB_HW)
+static void set_serial_descriptor(void)
+{
+    /* The power chip has one, but USB keeps away from that chip here */
+    device_descriptor.iSerialNumber = 0;
+}
 #elif defined(HAVE_AS3514)
 static void set_serial_descriptor(void)
 {
@@ -535,6 +546,12 @@ void usb_core_handle_transfer_completion(
 void usb_core_enable_driver(int driver, bool enabled)
 {
     drivers[driver]->enabled = enabled;
+#ifdef USB_PRODUCT_ID_AUDIO
+    /* Windows keeps what it decided for a VID/PID that has no serial number: the sound card
+     * is a different device, so it gets its own product id */
+    if(driver == USB_DRIVER_AUDIO)
+        device_descriptor.idProduct = enabled ? USB_PRODUCT_ID_AUDIO : USB_PRODUCT_ID;
+#endif
 }
 
 bool usb_core_driver_enabled(int driver)
@@ -1028,11 +1045,14 @@ static void request_handler_device(struct usb_ctrlrequest* req, uint8_t* reqdata
             request_handler_device_get_descriptor(req, reqdata, reqdata_size);
             break;
         case USB_REQ_SET_FEATURE:
+#ifndef YPR0N_USB_HW /* no port test modes there */
             if(req->wValue==USB_DEVICE_TEST_MODE) {
                 int mode = req->wIndex >> 8;
                 usb_core_control_response(USB_CONTROL_ACK, NULL, 0);
                 usb_drv_set_test_mode(mode);
-            } else {
+            } else
+#endif
+            {
                 usb_core_control_response(USB_CONTROL_STALL, NULL, 0);
             }
             break;
@@ -1326,7 +1346,7 @@ void usb_core_transfer_complete(int ep, int dir, int status, int length) {
         set_ep0_state(EP0_READY);
         break;
     default:
-        panicf("unhandled endpoint xfer completion ep0_state=%d dir=%d", ep0_state, dir);
+        usb_panicf("unhandled endpoint xfer completion ep0_state=%d dir=%d", ep0_state, dir);
         break;
     }
 
@@ -1428,6 +1448,15 @@ void usb_core_control_response(enum usb_control_response response, const void* d
         set_ep0_state(EP0_READY);
         usb_drv_stall(EP_CONTROL, true, true);
         restore_irq(oldlevel);
+#ifdef YPR0N_USB_AUDIO
+        /* How far a PC came that plays nothing */
+        static int logged;
+        if (usb_as_sound_card() && logged++ < 30)
+            ramlog_printf("sound card: refused request %x %x, %x %x, %d",
+                          handling_request.bRequestType,
+                          handling_request.bRequest, handling_request.wValue,
+                          handling_request.wIndex, handling_request.wLength);
+#endif
         return;
     }
 
@@ -1462,7 +1491,7 @@ void usb_core_control_response(enum usb_control_response response, const void* d
         }
         break;
     default:
-        panicf("usb_core: invalid control response ep_state=%d", ep0_state);
+        usb_panicf("usb_core: invalid control response ep_state=%d", ep0_state);
         break;
     }
     restore_irq(oldlevel);

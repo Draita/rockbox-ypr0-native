@@ -26,44 +26,6 @@ static void munge_name(char *buf, size_t bufsiz);
 /* directory ROM save slots belong in */
 #define STATE_DIR ROCKBOX_DIR "/rockboy"
 
-static int getbutton(char *text)
-{
-    int fw, fh;
-    int button;
-    rb->lcd_clear_display();
-    rb->font_getstringsize(text, &fw, &fh,0);
-    rb->lcd_putsxy(LCD_WIDTH/2-fw/2, LCD_HEIGHT/2-fh/2, text);
-    rb->lcd_update();
-    rb->sleep(30);
-
-    while (rb->button_get(false) != BUTTON_NONE)
-        rb->yield();
-
-    while(true)
-    {
-        button = rb->button_get(true);
-        button = button&(BUTTON_MAIN|BUTTON_REMOTE);
-
-        return button;
-    }
-}
-
-static void setupkeys(void)
-{
-    options.UP      = getbutton("Press Up");
-    options.DOWN    = getbutton("Press Down");
-    options.LEFT    = getbutton("Press Left");
-    options.RIGHT   = getbutton("Press Right");
-
-    options.A       = getbutton("Press A");
-    options.B       = getbutton("Press B");
-
-    options.START   = getbutton("Press Start");
-    options.SELECT  = getbutton("Press Select");
-
-    options.MENU    = getbutton("Press Menu");
-}
-
 /*
  * do_user_menu - create the user menu on the screen.
  *
@@ -91,10 +53,11 @@ int do_user_menu(void) {
         rb->yield();
 
     MENUITEM_STRINGLIST(menu, "Rockboy", NULL,
-                        "Load Game", "Save Game",
-                        "Options", "Reset", "Quit");
+                        "Resume", "Save", "Load",
+                        "Settings", "Restart", "Quit");
 
     rockboy_pcm_init();
+    save_before_menu();
 
     while(!done)
     {
@@ -102,22 +65,27 @@ int do_user_menu(void) {
 
         switch (result)
         {
-            case 0: /* Load Game */
-                do_slot_menu(true);
-                break;
-            case 1: /* Save Game */
-                do_slot_menu(false);
-                break;
-            case 2: /* Options */
-                do_opt_menu();
-                break;
-            case 3: /* Reset */
-                emu_reset();
+            case 0: /* Resume: back to the game */
                 done=true;
                 break;
-            case 4: /* Quit */
+            case 1: /* Save: to a slot */
+                do_slot_menu(false);
+                break;
+            case 2: /* Load: from a slot */
+                do_slot_menu(true);
+                break;
+            case 3: /* Settings */
+                do_opt_menu();
+                break;
+            case 4: /* Restart */
+                if (rb->yesno_pop("Start the game again?"))
+                {
+                    emu_reset();
+                    done=true;
+                }
+                break;
+            case 5: /* Quit: the place to go on from is saved when the plugin ends */
                 ret = USER_MENU_QUIT;
-                if(options.autosave) sn_save();
                 done=true;
                 break;
             default:
@@ -128,6 +96,9 @@ int do_user_menu(void) {
 
     rb->lcd_setfont(FONT_SYSFIXED); /* Reset the font */
     rb->lcd_clear_display(); /* Clear display for screen size changes */
+#ifdef HAVE_LCD_SCANOUT
+    rb->lcd_update(); /* the game only draws its own part */
+#endif
 
     /* Keep the RTC in sync */
 #if CONFIG_RTC
@@ -189,23 +160,40 @@ static void build_slot_path(char *buf, size_t bufsiz, int slot_id) {
  */
 static bool do_file(char *path, char *desc, bool is_load) {
     char desc_buf[DESC_SIZE];
+    char tmp[300];
     int fd, file_mode;
 
     /* set file mode */
-    file_mode = is_load ? O_RDONLY : (O_WRONLY | O_CREAT);
+    file_mode = is_load ? O_RDONLY : (O_WRONLY | O_CREAT | O_TRUNC);
+
+    /* a save goes to a new file first, renamed over the old one at the end */
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
     /* attempt to open file descriptor here */
-    if ((fd = open(path, file_mode, 0666)) < 0)
+    if ((fd = open(is_load ? path : tmp, file_mode, 0666)) < 0)
         return false;
 
     /* load/save state */
     if (is_load)
     {
+        /* a slot of the wrong size is refused before the game is touched */
+        if ((long)lseek(fd, 0, SEEK_END) != (long)sizeof(desc_buf) + sn_size())
+        {
+            close(fd);
+            return false;
+        }
+        lseek(fd, 0, SEEK_SET);
+
         /* load description */
         read(fd, desc_buf, sizeof(desc_buf));
 
-        /* load state */
-        loadstate(fd);
+        /* load state: if it fails part way the game starts again from its save */
+        if (loadstate(fd) != 0)
+        {
+            close(fd);
+            reload_save();
+            return false;
+        }
 
         /* print out a status message so the user knows the state loaded */
         rb->splashf(HZ * 1, "Loaded state from \"%s\"", path);
@@ -220,10 +208,21 @@ static bool do_file(char *path, char *desc, bool is_load) {
         /* save state */
         write(fd, desc_buf, sizeof(desc_buf));
         savestate(fd);
+        /* a short write must not replace the old slot */
+        if ((long)lseek(fd, 0, SEEK_END) != (long)sizeof(desc_buf) + sn_size())
+        {
+            close(fd);
+            rb->remove(tmp);
+            return false;
+        }
     }
 
-    /* close file descriptor */
-    close(fd);
+    /* close file descriptor: a failed close may mean a short write */
+    if (close(fd) < 0 || (!is_load && rb->rename(tmp, path) < 0))
+    {
+        rb->remove(tmp);
+        return false;
+    }
 
     /* return true (for success) */
     return true;
@@ -286,7 +285,9 @@ static bool do_slot(int slot_id, bool is_load) {
     /* load/save file */
     if (do_file(path_buf, desc_buf, is_load))
         return true;
-    if (!is_load && errno != EROFS) /* else the core has said so */
+    if (is_load)
+        rb->splash(HZ*2, "This slot could not be read");
+    else if (errno != EROFS) /* else the core has said so */
         rb->splash(HZ*2, "Could not save");
     return false;
 }
@@ -319,16 +320,23 @@ static int list_action_callback(int action, struct gui_synclist *lists)
  */
 static void do_slot_menu(bool is_load) {
     bool done=false;
-    char items[SLOT_COUNT][DESC_SIZE];
+    char items[SLOT_COUNT + 1][DESC_SIZE];
     int result;
     int i;
+    int count = SLOT_COUNT;
+    bool old = is_load && old_sn_ok();
     struct simplelist_info info;
 
-    /* create menu items */
+    /* create menu items; the owner's old save is the last one when it is there */
     for (i = 0; i < SLOT_COUNT; i++)
         slot_info(items[i], sizeof(*items), i, true);
+    if (old)
+    {
+        strlcpy(items[SLOT_COUNT], "Old save", sizeof(items[0]));
+        count++;
+    }
 
-    rb->simplelist_info_init(&info, NULL, SLOT_COUNT, (void *)items);
+    rb->simplelist_info_init(&info, NULL, count, (void *)items);
     info.get_name = slot_get_name;
     info.action_callback = list_action_callback;
 
@@ -340,6 +348,10 @@ static void do_slot_menu(bool is_load) {
         result = info.selection;
         if (result<SLOT_COUNT && result >= 0 )
             done = do_slot(result, is_load);
+        else if (old && result == SLOT_COUNT)
+            /* No: back to the list, nothing changed */
+            done = rb->yesno_pop("Replace the current save?") &&
+                   old_sn_load() == 0;
         else
             done = true;
     }
@@ -355,13 +367,13 @@ static void do_opt_menu(void)
         { "Off", -1 },
         { "On" , -1 },
     };
-
+    static const char * const on_off[2] = { "Off", "On" };
+    static const char * const stats_name[3] = { "Off", "Short", "Full" };
     static const struct opt_items stats[3] = {
         { "Off", -1 },
         { "Short" , -1 },
         { "Full" , -1 },
     };
-
     static const struct opt_items frameskip[]= {
         { "0 Max", -1 },
         { "1 Max", -1 },
@@ -392,7 +404,7 @@ static void do_opt_menu(void)
         { "Rotate Right" , -1 },
         { "Rotate Left" , -1 },
     };
-
+    static const char * const rotate_name[3] = { "No rotation", "Rotate Right", "Rotate Left" };
     static const struct opt_items scaling[]= {
         { "Scaled", -1 },
         { "Scaled - Maintain Ratio", -1 },
@@ -400,7 +412,6 @@ static void do_opt_menu(void)
         { "Unscaled", -1 },
 #endif
     };
-
     static const struct opt_items palette[]= {
         { "Brown (Default)", -1 },
         { "Gray", -1 },
@@ -422,21 +433,37 @@ static void do_opt_menu(void)
     };
 #endif
 
-    MENUITEM_STRINGLIST(menu, "Options", NULL,
-                        "Max Frameskip", "Autosave", "Sound", "Volume",
-                        "Stats", "Set Keys (Buggy)",
+    /* each line shows its current value: the labels are made before each showing */
+    char lab[7][40];
+    MENUITEM_STRINGLIST(menu, "Settings", NULL,
+                        "Max frameskip", "Sound", "Volume",
+                        "Stats",
 #ifdef HAVE_LCD_COLOR
-                        "Screen Size", "Screen Rotate", "Set Palette",
+                        "Screen size", "Screen rotate", "Palette",
 #endif
                         );
-
     options.dirty=1; /* Assume that the settings have been changed */
-
     struct viewport *parentvp = NULL;
     const struct settings_list* vol = rb->find_setting(&rb->global_status->volume);
 
     while(!done)
     {
+        snprintf(lab[0], sizeof(lab[0]), "Max frameskip: %d", options.maxskip);
+        snprintf(lab[1], sizeof(lab[1]), "Sound: %s", on_off[options.sound ? 1 : 0]);
+        snprintf(lab[3], sizeof(lab[3]), "Stats: %s", stats_name[options.showstats % 3]);
+        menu_[0] = lab[0];
+        menu_[1] = lab[1];
+        menu_[3] = lab[3];
+#ifdef HAVE_LCD_COLOR
+        snprintf(lab[4], sizeof(lab[4]), "Screen size: %s",
+                 (const char *)scaling[options.scaling % (int)(sizeof(scaling)/sizeof(*scaling))].string);
+        snprintf(lab[5], sizeof(lab[5]), "Screen rotate: %s", rotate_name[options.rotate % 3]);
+        snprintf(lab[6], sizeof(lab[6]), "Palette: %s",
+                 (const char *)palette[options.pal % (int)(sizeof(palette)/sizeof(*palette))].string);
+        menu_[4] = lab[4];
+        menu_[5] = lab[5];
+        menu_[6] = lab[6];
+#endif
         result = rb->do_menu(&menu, &selected, NULL, false);
 
         switch (result)
@@ -445,35 +472,29 @@ static void do_opt_menu(void)
                 rb->set_option("Max Frameskip", &options.maxskip, RB_INT, frameskip,
                     sizeof(frameskip)/sizeof(*frameskip), NULL );
                 break;
-            case 1: /* Autosave */
-                rb->set_option("Autosave", &options.autosave, RB_INT, onoff, 2, NULL );
-                break;
-            case 2: /* Sound */
+            case 1: /* Sound */
                 if(options.sound>1) options.sound=1;
                 rb->set_option("Sound", &options.sound, RB_INT, onoff, 2, NULL );
                 if(options.sound) sound_dirty();
                 break;
-            case 3: /* Volume */
+            case 2: /* Volume */
                 rb->option_screen((struct settings_list*)vol, parentvp, false, "Volume");
                 break;
-            case 4: /* Stats */
+            case 3: /* Stats */
                 rb->set_option("Stats", &options.showstats, RB_INT, stats, 3, NULL );
                 break;
-            case 5: /* Keys */
-                setupkeys();
-                break;
 #ifdef HAVE_LCD_COLOR
-            case 6: /* Screen Size */
+            case 4: /* Screen Size */
                 rb->set_option("Screen Size", &options.scaling, RB_INT, scaling,
                     sizeof(scaling)/sizeof(*scaling), NULL );
                 setvidmode();
                 break;
-            case 7: /* Screen rotate */
+            case 5: /* Screen rotate */
                 rb->set_option("Screen Rotate", &options.rotate, RB_INT, rotate,
                     sizeof(rotate)/sizeof(*rotate), NULL );
                 setvidmode();
                 break;
-            case 8: /* Palette */
+            case 6: /* Palette */
                 rb->set_option("Set Palette", &options.pal, RB_INT, palette, 17, NULL );
                 set_pal();
                 break;

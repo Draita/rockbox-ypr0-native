@@ -75,6 +75,9 @@
 #include "iap-usb.h"
 
 #include "voice_thread.h"
+#ifdef YPR0N_IDLE_WFI_SAFE
+#include "crash-ypr0n.h"
+#endif
 
 #if defined(DX50) || defined(DX90)
 #include "governor-ibasso.h"
@@ -1404,10 +1407,16 @@ const struct settings_list settings[] = {
                   "sleep instead of power off", set_suspend_on_power),
     /* not in a menu: which kind of sleep the kernel is asked for */
 #ifdef SAMSUNG_YPR0N
-    /* levels 1 to 3 of sleep-imx37.h; the last two have to pass their test on
-     * the player first */
-    CHOICE_SETTING(0, sleep_mode, -1, 0, "sleep mode", "doze,wait,stop", NULL,
+    /* levels 1 to 3 of sleep-imx37.h. The last needs -DYPR0N_DEEPSLEEP. */
+#ifdef YPR0N_DEEPSLEEP
+    /* Level 3 is the default, as it passed its test in sleep-fix. It falls back
+     * to level 1 if it is refused or fails, see imx37_sleep(). */
+    CHOICE_SETTING(0, sleep_mode, -1, 2, "sleep mode", "doze,wait,stop", NULL,
                    3, "doze", "wait", "stop"),
+#else
+    CHOICE_SETTING(0, sleep_mode, -1, 0, "sleep mode", "doze,wait", NULL,
+                   2, "doze", "wait"),
+#endif
 #else
     CHOICE_SETTING(0, sleep_mode, -1, 0, "sleep mode", "standby,mem", NULL, 2,
                    "standby", "mem"),
@@ -2537,6 +2546,12 @@ const struct settings_list settings[] = {
 
 #if defined(USB_ENABLE_STORAGE) && defined(HAVE_MULTIDRIVE)
     OFFON_SETTING(0, usb_skip_first_drive, LANG_USB_SKIP_FIRST_DRIVE, false, "usb skip first drive", usb_set_skip_first_drive),
+#endif
+
+#ifdef YPR0N_IDLE_WFI_SAFE
+    CHOICE_SETTING(0, cpu_pauses, LANG_CPU_PAUSES, CPU_PAUSES_ON, "cpu pauses",
+                   "off,on,not now", cpu_pauses_set, 3, ID2P(LANG_OFF),
+                   ID2P(LANG_ON), ID2P(LANG_OFF_UNTIL_RESTART)),
 #endif
 
     /* Customizable list */

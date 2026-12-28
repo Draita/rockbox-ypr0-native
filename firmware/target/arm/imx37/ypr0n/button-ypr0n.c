@@ -19,9 +19,11 @@
  ****************************************************************************/
 #include "config.h"
 #include "system.h"
+#include "kernel.h"
 #include "button.h"
 #include "gpio-imx37.h"
 #include "imx37.h"
+#include "ramlog.h"
 
 /* Pins as in gpio-ypr.h. Linux or cold_board() has set up the pads. */
 static const struct { uint8_t port, pin; uint16_t button; } keys[] =
@@ -40,6 +42,49 @@ void button_init_device(void)
 {
 }
 
+static volatile unsigned int presses;       /* of Power */
+static unsigned int presses_before;
+
+/* From every look at the buttons, the tick's among them. When Power goes up it
+ * can bounce, so down again within 50 ms is the same press. */
+static void count_power(bool down)
+{
+    static bool was_down;
+    static long up_since;
+
+    if (down == was_down)
+        return;
+    was_down = down;
+    if (!down)
+        up_since = current_tick;
+    else if (TIME_AFTER(current_tick, up_since + HZ/20))
+        presses++;
+}
+
+void button_watch_power(void)
+{
+    presses_before = presses;
+}
+
+bool button_power_tapped(void)
+{
+    return presses != presses_before;
+}
+
+void button_drop_press(void)
+{
+    long start = current_tick;
+    for (int i = 0; i < 250 && button_read_device() != BUTTON_NONE; i++)
+    {
+        wdt_feed();
+        sleep(HZ / 50);
+    }
+    /* Tells a press from something that looks like one */
+    ramlog_printf("button: up after %ld ms", (current_tick - start) * 1000/HZ);
+    sleep(HZ / 10);
+    button_clear_queue();
+}
+
 int button_read_device(void)
 {
     int buttons = BUTTON_NONE;
@@ -50,6 +95,7 @@ int button_read_device(void)
 
     if (gpio_read(2, 16)) /* this one is high */
         buttons |= BUTTON_POWER;
+    count_power(buttons & BUTTON_POWER);
 
     return buttons;
 }

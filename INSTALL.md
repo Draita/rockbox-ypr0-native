@@ -37,8 +37,7 @@ was tested only in an emulator. See "What is tested" below.
 ## Step 1: build the flash files
 
 1. Download `rockbox-ypr0-start-menu-...zip` from
-   [Releases](https://github.com/Draita/rockbox-ypr0-native/releases) and unpack it into a folder.
-   No release there yet? Then build the parts yourself, see `README.md` in the repository.
+   [Releases](https://github.com/Draita/rockbox-ypr0/releases) and unpack it into a folder.
 2. Open a terminal in that folder.
 3. Run:
 
@@ -130,14 +129,13 @@ write LightROM's Linux part back by itself on that player, and LightROM started 
 
 | | Real player | Emulator |
 |---|---|---|
-| Installing, start menu and its buttons, starting Rockbox from the menu | yes | yes |
-| Starting Rockbox directly, without the menu | yes | yes |
-| Playing music (an earlier build) | yes | yes |
-| This exact build of Rockbox | started and used briefly | yes |
-| Writing to the SD card | the test write at the start, yes | yes |
-| Building the music database | **no** | yes |
+| Installing, start menu and its buttons, starting Rockbox (with or without the menu) | yes | yes |
+| This exact build of Rockbox: starts, music, deep sleep, sound card for a PC | yes, a few hours | yes |
+| Processor pauses and variable voltage | yes, more than half an hour of music (the build before) | yes |
+| Saving to the SD card | yes | yes |
+| The games of this release (Games list, GBA, Game Boy, saves) | **copied to the player, no result yet** | yes |
+| USB drive with a PC | little | yes |
 | Doom with your own WAD | **no** | yes, an earlier build |
-| Random use for hours, card and headphones pulled out | **no** | yes |
 | Radio, other plugins and emulators | **no** | partly |
 | Copying the way-back file by hand | **no** | yes |
 | Recovering a player that doesn't start at all | **no** | no |
@@ -146,11 +144,17 @@ write LightROM's Linux part back by itself on that player, and LightROM started 
 
 - Only LightROM 4.6 Final X is supported. `make-rom.py` refuses other versions.
 - Charging is slow (about 50 mA) while Rockbox without Linux runs. The battery can go down
-  while you use it. Charge in LightROM.
-- Deep sleep and a lower processor voltage are not in this release.
+  while you use it. It is **not confirmed that charging stops when the battery is full**:
+  charge in LightROM, and don't leave the player on the cable unattended in Rockbox.
+- Deep sleep is off at first: turn on "Sleep instead of power off" in the settings. If you use
+  "CPU Pauses when Idle" (on at first) and the player freezes, it turns that setting off by itself.
+- After a freeze, wait about 2.5 minutes until the player goes off, then press Power briefly.
+- Without a button press in the first 60 seconds after a start, Rockbox switches off. This is on purpose.
+- The internal storage of the player is not used. Everything is on the SD card.
 - If the power goes just as a new playlist is created, that playlist can be empty.
 - The first database build can take minutes. A button press sends it to the background.
-- Doom needs your own WAD in `/.rocknative/doom`. The Game Boy, GBA and other emulators need your own games.
+- Doom needs your own WAD in `/.rocknative/doom`. The Game Boy, GBA and other emulators need your own games:
+  put `.gba`, `.gb` and `.gbc` files in the folder `Games` on the SD card and open Plugins > Games > games.
 - After a crash the next start writes the reason to `/.rocknative/crash.txt`, if `allow-writes` is there.
   Please add that file when you report a crash.
 - `make-rom.py` was only run on Windows and in Linux containers, not on macOS.
@@ -159,9 +163,8 @@ write LightROM's Linux part back by itself on that player, and LightROM started 
 
 - GPL v2 or later, like Rockbox. See `COPYING`.
 - Each file and its licence: see `LICENSES.md`.
-- Source: https://github.com/Draita/rockbox-ypr0-native
-  Tag `v0.1-experimental`. The source of this exact `menu.bin` is the branch
-  `start-menu-0.1`, built with `utils/ypr0tools/startmenu/build.sh`. The guard and `make-rom.py`
+- Source: https://github.com/Draita/rockbox-ypr0, tag `v0.2-experimental`. The source of this exact
+  `menu.bin` is the branch `start-menu-0.1`, built with `utils/ypr0tools/startmenu/build.sh`. The guard and `make-rom.py`
   are in `utils/ypr0tools/startmenu/`.
 - "Samsung", "YP-R0" and "LightROM" belong to their owners.
   This project is not connected to Samsung.

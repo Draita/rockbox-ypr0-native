@@ -22,6 +22,7 @@
 #include "adc.h"
 #include "ascodec.h"
 #include "ascodec-target.h"
+#include "i2c-imx37.h"
 #include "power.h"
 #include "powermgmt.h"
 #include "ata_idle_notify.h"
@@ -36,7 +37,9 @@
 #include "kernel.h"
 #include "lcd.h"
 #include "marker-ypr0n.h"
+#include "start-ypr0n.h"
 #include "ramlog.h"
+#include "usb.h"
 #endif
 
 /* Voltages as in the build for Linux, powermgmt-ypr0.c */
@@ -59,8 +62,9 @@ unsigned short percent_to_volt_charge[11] =
 
 #ifndef BOOTLOADER
 /** Without the battery's voltage nothing switches off in time. So a bus error
- ** may last a while, but not longer than this since the last measurement that
- ** really succeeded. **/
+ ** may last a while: this long since a measurement was started and failed, or,
+ ** when nobody measures (a hang, a plugin without a pause), twice this long
+ ** since the last one that really succeeded (see age in battery_tick()). **/
 #define BATTERY_LOST    (HZ * 60)
 
 static volatile long last_measured; /* tick */
@@ -130,7 +134,7 @@ static void battery_tick(void)
     wdt_tick();
 
     /* Half a minute with the battery measured: this start did not fail */
-    if (!good && TIME_AFTER(current_tick, HZ * 30) && last_measured > HZ)
+    if (!good && !start_running() && TIME_AFTER(current_tick, HZ * 30) && last_measured > HZ)
     {
         marker_clear();
         good = true;
@@ -161,8 +165,13 @@ static void battery_tick(void)
     if (sdguard_hold(true) && age < BATTERY_LOST + HZ * 5)
         return;
 #endif
+    if (i2c_busy() && age < BATTERY_LOST + HZ * 6)
+        return;
 
     disable_interrupt(IRQ_FIQ_STATUS);
+    /* The wait below is 10 s and wdt_tick() does not run in it: the high
+     * voltage first, so a watchdog restart in it finds that one */
+    set_cpu_frequency(0);
     gpio_mute(true);
     gpio_radio_off();
     ramlog_puts("battery: no measurement for 60 s, restart");
@@ -216,8 +225,13 @@ static void no_press_tick(void)
             return;
         }
     }
-    /* Music can go on by itself after a start, and so can the database */
-    if (audio_status() == AUDIO_STATUS_PLAY ||
+    /* Music can go on by itself after a start, and so can the database. And
+     * while it charges: switching off drops the current to 55 mA */
+    if (audio_status() == AUDIO_STATUS_PLAY || charger_is_charging() ||
+        start_running() ||  /* it has its own limit */
+#ifdef YPR0N_USB_HW
+        usb_inserted() ||   /* a PC, not a charger */
+#endif
 #ifdef HAVE_GUARDED_WRITES
         tagcache_gets_on() ||
 #endif
@@ -308,8 +322,168 @@ int _battery_voltage(void)
 }
 #endif
 
-/* The charger is only looked at here: it goes on as Linux left it, or as
- * ascodec_init() set it, and is safe by itself (the chip regulates). */
+#ifndef BOOTLOADER
+/** The charger: 350 mA with a cable, as Samsung's r0pmu.ko, a PC or a charger.
+ ** The chip regulates current and voltage and watches the temperature, but at
+ ** the end it only tells: datasheet 1.11, page 40 and register 0x25, "turn off
+ ** charger". So this switches it off, and after a time limit too. It goes on
+ ** again only after the cable was out. **/
+
+/* Seconds: an empty battery at the lowest current (datasheet: 8% less) while
+ * music and screen are on, and half of that again for the slow last part */
+#define CHARGE_LIMIT    (BATTERY_CAPACITY_DEFAULT * 3600 / \
+                         (CURRENT_MAX_CHG * 92 / 100 - CURRENT_NORMAL - \
+                          CURRENT_BACKLIGHT) * 3 / 2)
+
+static enum { CABLE_OUT, CHARGES, STOPPED } charger;
+
+bool charger_is_charging(void)
+{
+    return charger == CHARGES;
+}
+static int charger_is = -1;     /* what 0x19.1 has for sure, or -1 */
+
+static void charger_stop(const char *why, long ticks)
+{
+    ramlog_printf("charger: stop, %s, after %ld s", why, ticks / HZ);
+    charger = STOPPED;
+}
+
+static bool charger_set(int value)
+{
+    charger_is = pmu_write(AS3543_CHARGER, 1, value) == 0 ? value : -1;
+    return charger_is == value;
+}
+
+/* With every look at register 0x25 (value, or an error < 0) */
+/* What 0x19.1 says before anything is written. On the player it seems to follow
+ * the cable, not what was written. */
+static void charger_look(const char *cable)
+{
+    static int logged;
+
+    if (logged++ < 100)     /* a loose cable */
+        ramlog_printf("charger: cable %s, 19.1 reads %x", cable,
+                      ascodec_read_charger());
+}
+
+static void charger_step(int status)
+{
+    static long next, last, full_since, out_since, on_at, failed_at;
+    static long low_since, volt_next;   /* STOPPED, cable in, battery low */
+    static bool restarted;      /* the cable may start charging once again */
+    static long used;           /* ticks with 350 mA */
+    static int in, out, full;   /* how often in a row */
+    static bool was_on, failed;
+    long now = current_tick;
+
+    if (!pmu_identified() || pmu_id != 0x61 || TIME_BEFORE(now, next))
+        return;
+    next = now + HZ/4;          /* before the I2C: others call this too */
+    if (charger == CHARGES)
+        used += now - last;
+    last = now;
+
+    /* After "off" the chip might not tell the cable any more, so for "out" the
+     * pin must say so as well: else it would start again by itself */
+    bool cable = status >= 0 && (status & CHG_STATUS);
+    in = cable ? in + 1 : 0;
+    out = status >= 0 && !cable && !gpio_read(1, 26) ? out + 1 : 0;
+
+    if (out >= 2)
+    {
+        if (charger != CABLE_OUT)
+        {
+            charger_look("out");
+            out_since = now;
+        }
+        else if (TIME_AFTER(now, out_since + HZ*60))
+            used = 0;           /* not after every hiccup of a loose cable */
+        charger = CABLE_OUT;
+        restarted = false;
+        low_since = 0;
+    }
+    else if (charger == CHARGES)
+    {
+        if (status < 0)
+            charger_stop("status can't be read", used);
+        else if (used >= CHARGE_LIMIT * HZ)
+            charger_stop("time limit", used);
+        else if (!cable || !(status & CHG_ENDOFCH))
+            full = 0;
+        else if (full++ == 0)
+            full_since = now;
+        else if (full >= 60 && TIME_AFTER(now, full_since + HZ*60))
+            charger_stop("full", used);
+    }
+    else if (charger == STOPPED && cable && !restarted &&
+             used < CHARGE_LIMIT * HZ)
+    {
+        /* At 0x5d with the cable in the player may run from the battery (not
+         * known): when it is below 4.00 V for 5 minutes, once, 0x5c again.
+         * The time limit and "full" stop it as before. */
+        if (TIME_AFTER(now, volt_next))
+        {
+            int mv = _battery_voltage();
+            volt_next = now + HZ*5;
+            if (mv >= 4000)
+                low_since = 0;
+            else if (!low_since)
+                low_since = now;
+            else if (TIME_AFTER(now, low_since + HZ*300))
+            {
+                ramlog_printf("charger: again, %d mV", mv);
+                restarted = true;
+                charger = CHARGES;
+                on_at = now;
+                full = 0;
+                if (!charger_set(CHARGER_FULL))
+                    charger_stop("350 mA not set", used);
+            }
+        }
+    }
+    else if (charger == CABLE_OUT && in >= 6 && charger_is == CHARGER_LOW &&
+             (!was_on || TIME_AFTER(now, on_at + HZ*10)))
+    {
+        charger_look("in");
+        if (used >= CHARGE_LIMIT * HZ)
+            charger_stop("time limit", used);
+        else
+        {
+            charger = CHARGES;
+            was_on = true;
+            on_at = now;
+            full = 0;
+            if (!charger_set(CHARGER_FULL))
+                charger_stop("350 mA not set", used);
+        }
+    }
+
+    /* Only 350 mA is never tried again. This way it is, but not all the time */
+    int value = charger == CHARGES ? CHARGER_FULL :
+                charger == STOPPED ? CHARGER_OFF : CHARGER_LOW;
+    static int off_tries;
+    if (value != CHARGER_OFF)
+        off_tries = 0;
+    if (value != charger_is && off_tries < 3 &&
+        (!failed || TIME_AFTER(now, failed_at + HZ*10)))
+    {
+        failed = !charger_set(value);
+        failed_at = now;
+        /* The player's chip still says 0x5c after 0x5d. Whether it has stopped
+         * isn't known; more of the same doesn't help. */
+        if (failed && value == CHARGER_OFF && ++off_tries == 3)
+            ramlog_puts("charger: doesn't say it is off, left like this");
+    }
+}
+
+void charger_close(void)
+{
+    if (charger == CHARGES && !charger_set(CHARGER_LOW))
+        charger_set(CHARGER_OFF);
+}
+#endif
+
 static bool charging;
 
 unsigned int power_input_status(void)
@@ -317,11 +491,17 @@ unsigned int power_input_status(void)
     static int last_connected = -1;
     int status = ascodec_read(AS3514_IRQ_ENRD0);
 
+#ifndef BOOTLOADER
+    charger_step(status);
+#endif
     if (status < 0)
         return POWER_INPUT_NONE;
 
     int connected = !!(status & CHG_STATUS);
     charging = connected && !(status & CHG_ENDOFCH);
+#ifndef BOOTLOADER
+    charging = charging && charger != STOPPED;
+#endif
 
     if (connected != last_connected)
     {
@@ -332,6 +512,15 @@ unsigned int power_input_status(void)
         last_connected = connected;
     }
 
+#ifndef BOOTLOADER
+    /* Charging stopped (full, time limit) and the battery is below the
+     * shut-off level: the cable gives nothing, so it must not keep the low
+     * battery switch-off (powermgmt.c query_force_shutdown(), clean_shutdown())
+     * from happening. Not while it charges: that is what the 350 mA are for. */
+    if (connected && charger == STOPPED &&
+        battery_voltage() < battery_level_shutoff)
+        return POWER_INPUT_NONE;
+#endif
     return connected ? POWER_INPUT_MAIN_CHARGER : POWER_INPUT_NONE;
 }
 

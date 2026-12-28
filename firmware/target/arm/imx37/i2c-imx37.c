@@ -248,6 +248,13 @@ static int receive(unsigned int base, uint8_t *buf, int n)
     return 0;
 }
 
+static volatile bool busy;
+
+bool i2c_busy(void)
+{
+    return busy;
+}
+
 /* Writes nout bytes, then reads nin. Either may be 0. */
 static int transfer(struct i2c_bus *bus, int addr, const uint8_t *out,
                     int nout, uint8_t *in, int nin)
@@ -259,6 +266,7 @@ static int transfer(struct i2c_bus *bus, int addr, const uint8_t *out,
         return I2C_E_LENGTH;
 
     mutex_lock(&bus->mtx);
+    busy = true;            /* nothing in here gives up the CPU */
     ccm_gate(bus->gate, true);
 
     I2C_REG(base, IFDR) = clock_setting();
@@ -286,6 +294,7 @@ static int transfer(struct i2c_bus *bus, int addr, const uint8_t *out,
 
     I2C_REG(base, I2CR) = 0;
     ccm_gate(bus->gate, false);
+    busy = false;
     mutex_unlock(&bus->mtx);
 
     return rc;
@@ -327,4 +336,15 @@ int i2c_radio_write(const uint8_t *buf, int n)
 {
     return transfer(&radio_bus, RADIO_I2C_ADDR, buf, n, NULL, 0);
 }
+
+#ifdef YPR0N_USB_HW
+int i2c_cable_type(void)
+{
+    /* The only register that is ever asked for */
+    static const uint8_t reg = 0x0a;
+    uint8_t type;
+    int rc = transfer(&radio_bus, CABLE_I2C_ADDR, &reg, 1, &type, 1);
+    return rc < 0 ? rc : type;
+}
+#endif
 #endif

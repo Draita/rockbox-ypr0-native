@@ -42,6 +42,7 @@ static const struct config defaults = { 2, 0, 1, 1, 0, 0 };
 
 static char name[MAX_PATH], path[MAX_PATH];
 static bool options_changed, want_menu, quit;
+static const char *parameter_path;
 static fb_data *lcd_fb;
 static unsigned frames_shown, frames_run, fps_shown, fps_run;
 static long fps_tick;
@@ -157,12 +158,40 @@ static void sound_stop(void)
 }
 
 /** picture **/
+#ifdef HAVE_LCD_SCANOUT
+/* 24 bit colour of the low byte and of the high byte of a pixel */
+static uint32_t rgb_table[512];
+
+static void make_table(void)
+{
+    for (unsigned i = 0; i < 256; i++)
+    {
+        unsigned b = i & 31, g = i >> 5, r = i >> 3, h = i & 7;
+        rgb_table[i] = (b << 3 | b >> 2) | g << 10;
+        rgb_table[i + 256] = (h << 5 | h >> 1) << 8 | (r << 3 | r >> 2) << 16;
+    }
+}
+#endif
+
 static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch)
 {
     frames_run++;
     if (!data)
         return;             /* skipped frame */
     frames_shown++;
+#ifdef HAVE_LCD_SCANOUT
+    /* Straight to the screen: Rockbox's framebuffer would be written and read
+     * again for nothing. It keeps the text around the picture. */
+    char *out = rb->lcd_get_scanout();
+    if (out)
+    {
+        extern void gpsp_blit(void *dst, const void *src, const uint32_t *table);
+        out += (SCREEN_Y * LCD_WIDTH + (LCD_WIDTH - GBA_W) / 2) * 3;
+        for (unsigned y = 0; y < h; y++, out += LCD_WIDTH * 3)
+            gpsp_blit(out, (const char *)data + y * pitch, rgb_table);
+        return;
+    }
+#endif
     for (unsigned y = 0; y < h; y++)
     {
         const uint16_t *s = (const uint16_t *)((const char *)data + y * pitch);
@@ -272,6 +301,20 @@ static bool environment(unsigned cmd, void *data)
 /** saves **/
 static uint32_t saved_crc, seen_crc;
 static bool loaded;
+/* sram_locked: the save file exists but cannot be used whole: never written
+ * over. The automatic place (<name>.auto) goes only with the cartridge save
+ * and the ROM it was made with; the owner's .state is written by Save only. */
+struct place
+{
+    char magic[4];              /* "YPGA" */
+    uint32_t sav_crc, rom_crc, rom_size;
+};
+static struct place place_want;
+static bool sram_locked, state_dirty, save_warned, auto_loaded;
+/* bytes after the 128 KB of a cartridge save (clock data of some emulators) */
+static unsigned char sram_tail[64];
+static size_t sram_tail_len;
+int gpsp_crashed;               /* set by native.c: nothing is saved then */
 
 static uint32_t sram_crc(void)
 {
@@ -280,7 +323,8 @@ static uint32_t sram_crc(void)
 }
 
 /* write to a new file first, so a flat battery cannot ruin the old save */
-static bool write_file(const char *ext, const void *data, size_t size)
+static bool write_file2(const char *ext, const void *data, size_t size,
+                       const void *tail, size_t tail_size)
 {
     char tmp[MAX_PATH];
     rb->snprintf(tmp, sizeof(tmp), DATA_DIR "/%s.tmp", name);
@@ -289,8 +333,18 @@ static bool write_file(const char *ext, const void *data, size_t size)
     if (fd < 0)
         return false;
     bool ok = rb->write(fd, data, size) == (ssize_t)size;
+    if (ok && tail_size)
+        ok = rb->write(fd, tail, tail_size) == (ssize_t)tail_size;
     ok = rb->close(fd) == 0 && ok;
-    return ok && rb->rename(tmp, path) == 0;
+    if (ok && rb->rename(tmp, path) == 0)
+        return true;
+    rb->remove(tmp);
+    return false;
+}
+
+static bool write_file(const char *ext, const void *data, size_t size)
+{
+    return write_file2(ext, data, size, NULL, 0);
 }
 
 static bool read_file(const char *ext, void *data, size_t size, bool exact)
@@ -304,36 +358,161 @@ static bool read_file(const char *ext, void *data, size_t size, bool exact)
     return exact ? n == (ssize_t)size : n > 0;
 }
 
+/* the cartridge save: a smaller save is filled the way a new cartridge has
+ * it; only a file that is damaged, or cannot be read, is not written over */
+static bool valid_sram_size(long n)
+{
+    return n == 512 || n == 8192 || n == 32768 || n == 65536 || n == 131072 ||
+           (n > 131072 && n <= 131072 + (long)sizeof(sram_tail));
+}
+
+static void sram_load(void)
+{
+    void *data = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+    size_t size = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+    int fd;
+
+    sram_locked = false;
+    if (!size)
+        return;
+    rb->snprintf(path, sizeof(path), DATA_DIR "/%s.sav", name);
+    fd = rb->open(path, O_RDONLY);
+    if (fd < 0)
+    {
+        sram_locked = rb->file_exists(path);
+        if (!sram_locked)
+            rb->memset(data, 0xff, size);
+        return;
+    }
+    long fsize = rb->ffilesize(fd);
+    size_t want = fsize < (long)size ? (size_t)fsize : size;
+    ssize_t n = rb->read(fd, data, want);
+    sram_tail_len = 0;
+    if (n == (ssize_t)want && fsize > (long)size && fsize - (long)size <= (long)sizeof(sram_tail))
+        sram_tail_len = rb->read(fd, sram_tail, fsize - size);
+    rb->close(fd);
+    sram_locked = n != (ssize_t)want || !valid_sram_size(fsize) ||
+                  (fsize > (long)size && (long)sram_tail_len != fsize - (long)size);
+    if (!sram_locked && want < size)
+        rb->memset((unsigned char *)data + want, 0xff, size - want);
+}
+
 static bool sram_save(void)
 {
     uint32_t crc = sram_crc();
     if (crc == saved_crc)
         return true;
-    if (!write_file("sav", retro_get_memory_data(RETRO_MEMORY_SAVE_RAM),
-                    retro_get_memory_size(RETRO_MEMORY_SAVE_RAM)))
+    if (sram_locked || !write_file2("sav", retro_get_memory_data(RETRO_MEMORY_SAVE_RAM),
+                                    retro_get_memory_size(RETRO_MEMORY_SAVE_RAM),
+                                    sram_tail, sram_tail_len))
         return false;
     saved_crc = crc;
     return true;
 }
 
-static void state_io(bool save)
+/* 1: loaded. 0: there is none. -1: not for this save (core untouched).
+ * -2: it could not be loaded (core may be half loaded: start again). */
+static int place_read(const char *ext, const struct place *want)
 {
     size_t size = retro_serialize_size();
+    size_t hs = want ? sizeof(*want) : 0;
     /* the core's own malloc: the audio buffer is full of ROM */
     extern void *malloc(size_t);
     extern void free(void *);
-    void *buf = malloc(size);
-    bool ok = buf != NULL;
-    if (ok && save)
+    unsigned char *buf = malloc(hs + size);
+    if (!buf)
+        return -2;
+    rb->snprintf(path, sizeof(path), DATA_DIR "/%s.%s", name, ext);
+    int fd = rb->open(path, O_RDONLY);
+    if (fd >= 0)
     {
-        rb->memset(buf, 0, size);
-        ok = retro_serialize(buf, size) && write_file("state", buf, size);
+        long fsz = rb->ffilesize(fd);
+        rb->close(fd);
+        if (fsz != (long)(hs + size))  /* damaged or from another size: core untouched */
+        {
+            free(buf);
+            return -1;
+        }
     }
-    else if (ok)
-        ok = read_file("state", buf, size, true) && retro_unserialize(buf, size);
+    bool ok = read_file(ext, buf, hs + size, true);
+    bool exists = rb->file_exists(path);
+    if (ok && want)
+    {
+        struct place h;
+        rb->memcpy(&h, buf, hs);
+        ok = h.magic[0] == 'Y' && h.magic[1] == 'P' && h.magic[2] == 'G' &&
+             h.magic[3] == 'A' && h.sav_crc == want->sav_crc &&
+             h.rom_crc == want->rom_crc && h.rom_size == want->rom_size;
+        if (!ok)
+        {
+            free(buf);
+            return exists ? -1 : 0;
+        }
+    }
+    if (ok)
+        ok = retro_unserialize(buf + hs, size);
     free(buf);
-    rb->splash(HZ, ok ? (save ? "State saved" : "State loaded")
-                      : (save ? "Could not save" : "No saved state"));
+    return ok ? 1 : exists ? -2 : 0;
+}
+
+/* writes the place (with its header) or, with want NULL, the manual state */
+static bool place_write(const char *ext, const struct place *p)
+{
+    size_t size = retro_serialize_size();
+    size_t hs = p ? sizeof(*p) : 0;
+    extern void *malloc(size_t);
+    extern void free(void *);
+    unsigned char *buf = malloc(hs + size);
+    bool ok = buf != NULL;
+    if (ok)
+    {
+        rb->memset(buf, 0, hs + size);
+        if (p)
+            rb->memcpy(buf, p, hs);
+        ok = retro_serialize(buf + hs, size) && write_file(ext, buf, hs + size);
+    }
+    free(buf);
+    return ok;
+}
+
+static void state_io(bool save)
+{
+    if (save)
+    {
+        bool ok = sram_save() && place_write("state", NULL);
+        rb->splash(HZ, ok ? "Game saved" : "Could not save the game");
+        return;
+    }
+    int r = place_read("state", NULL);
+    if (r > 0)
+    {
+        rb->splash(HZ, "Game loaded");
+    }
+    else if (r == 0)
+        rb->splash(HZ, "No saved game");
+    else if (r == -1)
+        rb->splash(HZ * 3, "The saved game could not be read");
+    else
+    {
+        retro_reset();      /* a half-read place can leave the core broken */
+        state_dirty = true;
+        rb->splash(HZ * 3, "Saved game could not be read: started again");
+    }
+}
+
+/* the ROM that a place goes with: its header and its size */
+static void rom_id(const char *file)
+{
+    unsigned char head[0x150];
+    int fd = rb->open(file, O_RDONLY);
+    rb->memcpy(place_want.magic, "YPGA", 4);
+    place_want.rom_crc = place_want.rom_size = 0;
+    if (fd < 0)
+        return;
+    place_want.rom_size = (uint32_t)rb->ffilesize(fd);
+    if (rb->read(fd, head, sizeof(head)) == (ssize_t)sizeof(head))
+        place_want.rom_crc = rb->crc_32(head, sizeof(head), 0xffffffff);
+    rb->close(fd);
 }
 
 /** menu **/
@@ -360,19 +539,57 @@ static void draw_screen(void)
     rb->lcd_update();
 }
 
-static void options_menu(void)
+/* the rarely changed things: each line shows its current value */
+static void settings_menu(void)
 {
     static const struct opt_items user[] = {
         { "Shift (L, R, Select)", -1 }, { "L", -1 }, { "R", -1 } };
     static const struct opt_items skip[] = {
         { "Off", -1 }, { "Automatic", -1 }, { "Every other frame", -1 } };
+    static const char * const user_name[] = { "Shift", "L", "R" };
+    static const char * const skip_name[] = { "Off", "Automatic", "Every other" };
+    static const char * const on_off[] = { "Off", "On" };
+    char lab[5][32];
     int sel = 0;
-    MENUITEM_STRINGLIST(menu, "gpSP", NULL, "Resume game", "Save state",
-                        "Load state", "User button", "Swap A and B", "Sound",
-                        "Frame skipping", "Show speed", "Restart game", "Quit");
+    MENUITEM_STRINGLIST(menu, "Settings", NULL, "User button", "Swap A and B",
+                        "Sound", "Frame skipping", "Show speed");
+    for (bool done = false; !done; )
+    {
+        rb->snprintf(lab[0], sizeof(lab[0]), "User button: %s", user_name[cfg.user_button]);
+        rb->snprintf(lab[1], sizeof(lab[1]), "Swap A and B: %s", on_off[cfg.swap_ab]);
+        rb->snprintf(lab[2], sizeof(lab[2]), "Sound: %s", on_off[cfg.sound]);
+        rb->snprintf(lab[3], sizeof(lab[3]), "Frame skipping: %s", skip_name[cfg.frameskip]);
+        rb->snprintf(lab[4], sizeof(lab[4]), "Show speed: %s", on_off[cfg.show_fps]);
+        for (int i = 0; i < 5; i++)
+            menu_[i] = lab[i];
+        done = true;
+        switch (rb->do_menu(&menu, &sel, NULL, false))
+        {
+        case 0: rb->set_option("User button", &cfg.user_button, RB_INT, user, 3, NULL);
+                done = false; break;
+        case 1: cfg.swap_ab = !cfg.swap_ab; done = false; break;
+        case 2: cfg.sound = !cfg.sound; done = false; break;
+        case 3: rb->set_option("Frame skipping", &cfg.frameskip, RB_INT, skip, 3, NULL);
+                done = false; break;
+        case 4: cfg.show_fps = !cfg.show_fps; done = false; break;
+        case MENU_ATTACHED_USB: exit(PLUGIN_USB_CONNECTED);
+        }
+    }
+}
+
+static void options_menu(void)
+{
+    int sel = 0;
+    MENUITEM_STRINGLIST(menu, "gpSP", NULL, "Resume", "Save", "Load",
+                        "Settings", "Restart", "Quit");
     sound_stop();
     if (!sram_save())
         rb->splash(HZ * 2, "Could not write the save file");
+    else if (state_dirty && !sram_locked)   /* before the menu: a power off in it loses nothing */
+    {
+        place_want.sav_crc = sram_crc();
+        place_write("auto", &place_want);
+    }
     backlight_use_settings();
     rb->button_clear_queue();
     for (bool done = false; !done; )
@@ -380,26 +597,18 @@ static void options_menu(void)
         done = true;
         switch (rb->do_menu(&menu, &sel, NULL, false))
         {
-        case 1: state_io(true); break;
-        case 2: state_io(false); break;
-        case 3: rb->set_option("User button", &cfg.user_button, RB_INT, user, 3, NULL);
-                done = false; break;
-        case 4: cfg.swap_ab = !cfg.swap_ab;
-                rb->splash(HZ, cfg.swap_ab ? "Back is A, Menu is B" : "Menu is A, Back is B");
-                done = false; break;
-        case 5: cfg.sound = !cfg.sound;
-                rb->splash(HZ, cfg.sound ? "Sound on" : "Sound off");
-                done = false; break;
-        case 6: rb->set_option("Frame skipping", &cfg.frameskip, RB_INT, skip, 3, NULL);
-                done = false; break;
-        case 7: cfg.show_fps = !cfg.show_fps;
-                rb->splash(HZ, cfg.show_fps ? "Speed shown" : "Speed hidden");
-                done = false; break;
-        case 8: if (rb->yesno_pop("Restart the game?")) retro_reset();
+        case 1: state_io(true); done = false; break;
+        case 2: state_io(false); done = false; break;
+        case 3: settings_menu(); done = false; break;
+        case 4: if (rb->yesno_pop("Start the game again?"))
+                {
+                    retro_reset();
+                    state_dirty = true;
+                }
                 else done = false;
                 break;
-        case 9: quit = true; break;
-        case MENU_ATTACHED_USB: _exit(PLUGIN_USB_CONNECTED);
+        case 5: quit = true; break;
+        case MENU_ATTACHED_USB: exit(PLUGIN_USB_CONNECTED);
         }
     }
     options_changed = true;
@@ -427,7 +636,26 @@ static void cleanup(void)
     if (loaded)
     {
         loaded = false;
-        sram_save();
+        if (gpsp_crashed)
+        {
+            /* a crashed game is neither saved nor continued; a place that was
+             * loaded in this session is removed, so the next start is clean */
+            if (auto_loaded)
+            {
+                rb->snprintf(path, sizeof(path), DATA_DIR "/%s.auto", name);
+                rb->remove(path);
+            }
+        }
+        else
+        {
+            /* Quit, Power off, sleep and USB all come here: the save first,
+             * then the place that goes with it */
+            if (sram_save() && state_dirty && !sram_locked)
+            {
+                place_want.sav_crc = sram_crc();
+                place_write("auto", &place_want);
+            }
+        }
         retro_unload_game();
         retro_deinit();
     }
@@ -445,6 +673,7 @@ enum plugin_status plugin_start(const void *parameter)
         return PLUGIN_OK;
     }
 
+    parameter_path = parameter;
     const char *base = rb->strrchr(parameter, '/');
     rb->strlcpy(name, base ? base + 1 : parameter, sizeof(name) - 8);
     char *dot = rb->strrchr(name, '.');
@@ -476,6 +705,7 @@ enum plugin_status plugin_start(const void *parameter)
     retro_set_input_poll(input_poll);
     retro_set_input_state(input_state);
     retro_init();
+    rom_id(parameter);
     struct retro_game_info info = { .path = parameter };
     if (!retro_load_game(&info))
     {
@@ -483,13 +713,36 @@ enum plugin_status plugin_start(const void *parameter)
         rb->splash(HZ * 3, "Could not open this game");
         return PLUGIN_ERROR;
     }
-    read_file("sav", retro_get_memory_data(RETRO_MEMORY_SAVE_RAM),
-              retro_get_memory_size(RETRO_MEMORY_SAVE_RAM), false);
+    sram_load();
     seen_crc = saved_crc = sram_crc();
     loaded = true;
     rb_atexit(cleanup);
     warn_no_saves();
+    if (sram_locked)
+        rb->splash(HZ * 3, "The save file could not be read: it will not be written over");
+    /* continue where the game was left: only with this save and this ROM */
+    place_want.sav_crc = sram_crc();
+    int st = place_read("auto", &place_want);
+    if (st > 0)
+    {
+        auto_loaded = true;
+        rb->splash(HZ, "Continued where you left off");
+    }
+    else if (st == -1)
+        rb->splash(HZ * 2, "The saved place is for another save: starting from the save");
+    else if (st == -2)
+    {
+        /* the core may be half loaded: start again, and read the save back */
+        retro_reset();
+        sram_load();
+        seen_crc = saved_crc = sram_crc();
+        rb->splash(HZ * 3, "The saved place could not be read: starting from the save");
+    }
+    state_dirty = false;
 
+#ifdef HAVE_LCD_SCANOUT
+    make_table();
+#endif
     backlight_ignore_timeout();
     draw_screen();
     rb->button_clear_queue();
@@ -505,6 +758,7 @@ enum plugin_status plugin_start(const void *parameter)
             status_cb(true, fill * 100 / RING, fill < RING / 4);
         }
         retro_run();
+        state_dirty = true;
         rb->yield();        /* a slow game never waits below */
 
         /* the sound card is the clock; give up waiting if it stalls */
@@ -531,7 +785,15 @@ enum plugin_status plugin_start(const void *parameter)
         {
             uint32_t crc = sram_crc();
             if (crc == seen_crc && crc != saved_crc)
-                sram_save();
+            {
+                if (sram_save())
+                    save_warned = false;
+                else if (!save_warned)
+                {
+                    save_warned = true;     /* once; it is tried again */
+                    rb->splash(HZ * 2, "Could not write the save file");
+                }
+            }
             seen_crc = crc;
             save_tick = now;
         }
@@ -539,6 +801,21 @@ enum plugin_status plugin_start(const void *parameter)
         {
             want_menu = false;
             options_menu();
+        }
+    }
+    /* Quit from the menu of a game under /Games: the Games list again. The
+     * save is written first; this is not done for USB, sleep, power off or a crash. */
+    if (quit && !gpsp_crashed && !rb->strncmp(parameter_path, "/Games/", 7))
+    {
+        if (sram_save() && state_dirty && !sram_locked)
+        {
+            place_want.sav_crc = sram_crc();
+            place_write("auto", &place_want);
+            state_dirty = false;
+        }
+        if (rb->file_exists(PLUGIN_GAMES_DIR "/games.rock"))
+        {
+            return rb->plugin_open(PLUGIN_GAMES_DIR "/games.rock", NULL);
         }
     }
     return PLUGIN_OK;       /* cleanup() runs from the exit handler */

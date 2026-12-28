@@ -81,6 +81,9 @@
 #ifdef HAVE_GENERAL_PURPOSE_LED
 #include "led-general-purpose.h"
 #endif
+#ifdef YPR0N_IDLE_WFI_SAFE
+#include "crash-ypr0n.h"
+#endif
 
 #ifndef __PCTOOL__
 #include "open_plugin.h"
@@ -163,6 +166,21 @@ static void rename_temp_file(const char *tempfile,
 }
 #endif /* ndef ROCKBOX_NO_TEMP_SETTINGS_FILE */
 
+#ifdef YPR0N_BACKGROUND_CHECK
+#include "guarded_writes.h"
+/* Making the new files current is a change of the card: not while the card
+ * is checked. settings_load() reads both, so nothing is lost; after the check
+ * main.c asks again. */
+void settings_rename_temps(void)
+{
+    if (!sdguard_on_nowait())
+        return;
+    /* make temp files current make current files .old */
+    rename_temp_file(RESUMEFILE_TEMP, RESUMEFILE, RESUMEFILE".old");
+    rename_temp_file(CONFIGFILE_TEMP, CONFIGFILE, CONFIGFILE".old");
+}
+#endif
+
 #endif // !__PCTOOL__
 
 const char* setting_get_cfgvals(const struct settings_list *setting)
@@ -216,9 +234,13 @@ void settings_load(void)
     logf("\r\n%s()\r\n", __func__);
     debug_available_settings();
 
+#ifdef YPR0N_BACKGROUND_CHECK
+    settings_rename_temps();
+#else
     /* make temp files current make current files .old */
     rename_temp_file(RESUMEFILE_TEMP, RESUMEFILE, RESUMEFILE".old");
     rename_temp_file(CONFIGFILE_TEMP, CONFIGFILE, CONFIGFILE".old");
+#endif
 
 #ifdef HAVE_GUARDED_WRITES
     /* still there if the card can't be written this time; an empty one
@@ -1216,6 +1238,10 @@ void settings_apply(bool read_disk)
 #endif
 #if defined(USB_ENABLE_AUDIO) || defined(HAVE_HOST_USB_AUDIO)
     usb_set_audio(global_settings.usb_audio);
+#endif
+#ifdef YPR0N_IDLE_WFI_SAFE
+    global_settings.cpu_pauses = cpu_pauses_start(global_settings.cpu_pauses);
+    cpu_pauses_set(global_settings.cpu_pauses);
 #endif
 #if defined(HAVE_GENERAL_PURPOSE_LED)
     led_hw_on();

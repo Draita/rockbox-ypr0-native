@@ -368,10 +368,103 @@ static int prime_transfer(int ep_num, void* ptr, int len, bool send, bool wait);
 static void prepare_td(struct transfer_descriptor* td,
         struct transfer_descriptor* previous_td, void *ptr, int len,int pipe);
 static void bus_reset(void);
+static void td_set_buf_ptr(struct transfer_descriptor* td, const void* ptr);
 static void init_control_queue_heads(void);
 /*-------------------------------------------------------------------------*/
 static bool address_status;
 static bool handle_set_address(struct usb_ctrlrequest *req);
+
+/* The core reads and writes the lists in RAM by itself. Where that memory has
+ * another address for it than for the CPU, the target says how to convert. */
+#ifndef USB_BUS_ADDR
+#define USB_BUS_ADDR(a)     ((unsigned int)(a))
+#define USB_CPU_ADDR(a)     (a)
+#endif
+
+/* Wait for bits to clear */
+static bool wait_clear(volatile unsigned int *reg, unsigned int mask,
+                       const char *what)
+{
+#ifdef USB_FAIL_SOFT
+    for (int us = 0; *reg & mask; us++) {
+        if (us >= 10000) {
+            usb_drv_failed(what);
+            return false;
+        }
+        udelay(1);
+    }
+#else
+    (void)what;
+    while (*reg & mask);
+#endif
+    return true;
+}
+
+#ifdef USB_ISO_RECV_SLOTS
+static struct transfer_descriptor iso_td[USB_ISO_RECV_SLOTS]
+    USB_DEVBSS_ATTR __attribute__((aligned(32)));
+static int iso_pipe = -1;           /* -1: not in use */
+static unsigned int iso_next;       /* the oldest, the first to be filled */
+static char *iso_buf;
+static int iso_room, iso_size;
+
+/* Behind the others. The core may be using the list: only if it has come to
+ * the end it has to be started again, and ATDTW tells that for sure. */
+static void iso_arm(unsigned int i)
+{
+    const unsigned int mask = pipe2mask[iso_pipe];
+    struct queue_head *qh = &qh_array[iso_pipe];
+    struct transfer_descriptor *td = &iso_td[i];
+    unsigned int primed = 0;
+
+    td_set_buf_ptr(td, iso_buf + i * iso_room);
+    td->next_td_ptr = DTD_NEXT_TERMINATE;
+    td->size_ioc_sts = (iso_size << DTD_LENGTH_BIT_POS) |
+                       DTD_STATUS_ACTIVE | DTD_IOC;
+    iso_td[(i + USB_ISO_RECV_SLOTS - 1) % USB_ISO_RECV_SLOTS].next_td_ptr =
+        USB_BUS_ADDR(td);
+
+    if (REG_ENDPTPRIME & mask)
+        return;
+    for (int n = 0; n < 100; n++) {
+        REG_USBCMD |= USBCMD_ATDTW;
+        primed = REG_ENDPTSTATUS & mask;
+        if (REG_USBCMD & USBCMD_ATDTW)
+            break;
+    }
+    REG_USBCMD &= ~USBCMD_ATDTW;
+    if (primed)
+        return;
+
+    qh->dtd.next_td_ptr = USB_BUS_ADDR(td);
+    qh->dtd.size_ioc_sts &= ~(QH_STATUS_HALT | QH_STATUS_ACTIVE);
+    REG_ENDPTPRIME |= mask;
+}
+
+void *usb_drv_iso_buffer(void)
+{
+    return iso_buf + iso_next * iso_room;
+}
+#endif
+
+static void flush_endpoints(unsigned int mask)
+{
+#ifdef USB_FAIL_SOFT
+    /* A packet that is under way keeps its buffer from the flush; the status
+     * then still shows it, and it takes another one */
+    for (int i = 0; i < 100; i++) {
+        REG_ENDPTFLUSH = mask;
+        if (!wait_clear(&REG_ENDPTFLUSH, mask, "flush"))
+            return;
+        if (!(REG_ENDPTSTATUS & mask))
+            return;
+    }
+    usb_drv_failed("busy endpoint");
+#else
+    REG_ENDPTFLUSH = mask;
+    wait_clear(&REG_ENDPTFLUSH, mask, "flush");
+#endif
+}
 
 /* SET_ADDRESS status belongs to this driver, not the core EP0 machine. */
 static void complete_transfer(int ep, int dir, int status, int length)
@@ -389,7 +482,7 @@ static void usb_drv_stop(void)
     REG_USBCMD &= ~USBCMD_RUN;
 }
 
-static void usb_drv_reset(void)
+static bool usb_drv_reset(void)
 {
     int oldlevel = disable_irq_save();
     REG_USBCMD &= ~USBCMD_RUN;
@@ -401,7 +494,8 @@ static void usb_drv_reset(void)
 #endif
     sleep(HZ/20);
     REG_USBCMD |= USBCMD_CTRL_RESET;
-    while (REG_USBCMD & USBCMD_CTRL_RESET);
+    if (!wait_clear(&REG_USBCMD, USBCMD_CTRL_RESET, "reset"))
+        return false;
 
 #if CONFIG_CPU == PP5022 || CONFIG_CPU == PP5024
     /* On a CPU which identifies as a PP5022, this
@@ -426,14 +520,16 @@ static void usb_drv_reset(void)
     outl(inl(0x70000028) & ~0x800, 0x70000028);
     while ((inl(0x70000028) & 0x80) == 0);
 #endif
+    return true;
 }
 
 static void td_set_buf_ptr(struct transfer_descriptor* td, const void* ptr){
-    td->buff_ptr0 = (unsigned int)ptr;
-    td->buff_ptr1 = ((unsigned int)ptr & 0xfffff000) + 0x1000;
-    td->buff_ptr2 = ((unsigned int)ptr & 0xfffff000) + 0x2000;
-    td->buff_ptr3 = ((unsigned int)ptr & 0xfffff000) + 0x3000;
-    td->buff_ptr4 = ((unsigned int)ptr & 0xfffff000) + 0x4000;
+    const unsigned int addr = USB_BUS_ADDR(ptr);
+    td->buff_ptr0 = addr;
+    td->buff_ptr1 = (addr & 0xfffff000) + 0x1000;
+    td->buff_ptr2 = (addr & 0xfffff000) + 0x2000;
+    td->buff_ptr3 = (addr & 0xfffff000) + 0x3000;
+    td->buff_ptr4 = (addr & 0xfffff000) + 0x4000;
 }
 
 /* One-time driver startup init */
@@ -503,8 +599,32 @@ static void init_endpoint(int ep, int type, int mps) {
 void usb_drv_init(void)
 {
     /* USB core decides */
-    usb_drv_reset();
+    if (!usb_drv_reset())
+        return;
 
+#ifdef YPR0N_USB_HW
+    /* dr_controller_setup() in Samsung's arcotg_udc.ko, in its order. A SETUP
+     * may overwrite the last one, see setup_received(). */
+    init_control_queue_heads();
+    memset(td_array, 0, sizeof td_array);
+    REG_USBMODE = (REG_USBMODE & ~USBMODE_CTRL_MODE_HOST) |
+                  USBMODE_CTRL_MODE_DEVICE | USBMODE_SETUP_LOCK_OFF;
+    REG_USBSTS = 0;
+    REG_ENDPOINTLISTADDR = USB_BUS_ADDR(qh_array);
+    /* the PHY inside the chip, 16 bits wide */
+    REG_PORTSC1 = (REG_PORTSC1 & ~(PORTSCX_PHY_TYPE_SEL | PORTSCX_PORT_WIDTH |
+                                   PORTSCX_PORT_FORCE_FULL_SPEED)) |
+                  PORTSCX_PTS_UTMI | PORTSCX_PTW_16BIT;
+#if defined(USB_ENABLE_AUDIO) && !defined(BOOTLOADER)
+    /* As a sound card at full speed. The feedback counts samples per frame
+     * there, for everybody. At high speed it should be per microframe, and what
+     * a PC makes of our value isn't sure: Windows let the sound run dry. */
+    if (usb_as_sound_card())
+        REG_PORTSC1 |= PORTSCX_PORT_FORCE_FULL_SPEED;
+#endif
+    REG_ENDPTCTRL0 |= EPCTRL_RX_ENABLE;
+    REG_ENDPTCTRL0 |= EPCTRL_TX_ENABLE;
+#else
     REG_USBMODE = USBMODE_CTRL_MODE_DEVICE;
 
 #ifdef USB_NO_HIGH_SPEED
@@ -516,7 +636,8 @@ void usb_drv_init(void)
     init_control_queue_heads();
     memset(td_array, 0, sizeof td_array);
 
-    REG_ENDPOINTLISTADDR = (unsigned int)qh_array;
+    REG_ENDPOINTLISTADDR = USB_BUS_ADDR(qh_array);
+#endif /* YPR0N_USB_HW */
     REG_DEVICEADDR = 0;
 
     /* enable USB interrupts */
@@ -524,6 +645,9 @@ void usb_drv_init(void)
         USBINTR_INT_EN |
         USBINTR_ERR_INT_EN |
         USBINTR_PTC_DETECT_EN |
+#ifdef USB_FAIL_SOFT
+        USBINTR_SYS_ERR_EN |
+#endif
         USBINTR_RESET_EN;
 
     usb_drv_int_enable(true);
@@ -563,6 +687,15 @@ void usb_drv_int(void)
 {
     unsigned int usbintr = REG_USBINTR; /* Only watch enabled ints */
     unsigned int status = REG_USBSTS & usbintr;
+
+#ifdef USB_FAIL_SOFT
+    /* It could not read or write the RAM: it has stopped by itself */
+    if (status & USBSTS_SYS_ERR) {
+        REG_USBSTS = status;
+        usb_drv_failed("bus error");
+        return;
+    }
+#endif
 
     /* Reset invalidates all old completions, including the audio ring.
      * Do not dispatch a simultaneous SOF or IOC using stale descriptors. */
@@ -698,13 +831,57 @@ bool usb_drv_powered(void)
 void usb_drv_reset_endpoint(int endpoint, bool send)
 {
     int pipe = EP_NUM(endpoint) * 2 + (send ? 1 : 0);
-    unsigned int mask = pipe2mask[pipe];
-    REG_ENDPTFLUSH = mask;
-    while (REG_ENDPTFLUSH & mask);
+#ifdef USB_ISO_RECV_SLOTS
+    if (pipe == iso_pipe)
+        iso_pipe = -1;
+#endif
+    flush_endpoints(pipe2mask[pipe]);
 }
+
+#ifdef USB_ISO_RECV_SLOTS
+void usb_drv_iso_recv_start(int ep, void *buf, int room, int size)
+{
+    int oldlevel = disable_irq_save();
+
+    usb_drv_reset_endpoint(ep, false);
+    REG_ENDPTCOMPLETE = pipe2mask[EP_NUM(ep) * 2];
+    memset(iso_td, 0, sizeof iso_td);
+    iso_buf = buf;
+    iso_room = room;
+    iso_size = size;
+    iso_next = 0;
+    iso_pipe = EP_NUM(ep) * 2;
+    for (int i = 0; i < USB_ISO_RECV_SLOTS; i++)
+        iso_arm(i);
+
+    restore_irq(oldlevel);
+}
+
+static void iso_received(void)
+{
+    /* iso_pipe: the class driver may stop it */
+    for (int n = 0; n < USB_ISO_RECV_SLOTS && iso_pipe >= 0; n++) {
+        const unsigned int i = iso_next;
+        const unsigned int sts = iso_td[i].size_ioc_sts;
+
+        if (sts & DTD_STATUS_ACTIVE)
+            break;
+        complete_transfer(iso_pipe / 2, USB_DIR_OUT, sts & DTD_ERROR_MASK,
+            iso_size - ((sts & DTD_PACKET_SIZE) >> DTD_LENGTH_BIT_POS));
+        if (iso_pipe >= 0) {
+            iso_arm(i);
+            iso_next = (i + 1) % USB_ISO_RECV_SLOTS;
+        }
+    }
+}
+#endif
 
 void usb_drv_set_test_mode(int mode)
 {
+#ifdef YPR0N_USB_HW
+    /* The port is not for that here. usb_core.c refuses the request. */
+    (void)mode;
+#else
     switch(mode){
         case 0:
             REG_PORTSC1 &= ~PORTSCX_PORT_TEST_CTRL;
@@ -727,6 +904,7 @@ void usb_drv_set_test_mode(int mode)
     }
     usb_drv_reset();
     REG_USBCMD |= USBCMD_RUN;
+#endif
 }
 
 /* batched request api  */
@@ -796,15 +974,15 @@ int usb_drv_batch_start(void) {
     memset(batch_td_array, 0, sizeof(struct transfer_descriptor) * USB_BATCH_SLOTS);
     for(int i = 0; i < USB_BATCH_SLOTS; i += 1) {
         struct transfer_descriptor* td = &batch_td_array[i];
-        td->next_td_ptr = (unsigned int)&batch_td_array[(i + 1) % USB_BATCH_SLOTS];
+        td->next_td_ptr = USB_BUS_ADDR(&batch_td_array[(i + 1) % USB_BATCH_SLOTS]);
     }
 
     /* configure queue head */
     const int pipe = ep_to_pipe_index(batch_ep);
     struct queue_head* const qh = &qh_array[pipe];
 
-    qh->curr_dtd_ptr = (unsigned int)&batch_td_array[0]; /* or error check in sof_received may read random location */
-    qh->dtd.next_td_ptr = (unsigned int)&batch_td_array[0];
+    qh->curr_dtd_ptr = USB_BUS_ADDR(&batch_td_array[0]); /* or error check in sof_received may read random location */
+    qh->dtd.next_td_ptr = USB_BUS_ADDR(&batch_td_array[0]);
     qh->dtd.size_ioc_sts = 0;
 
     /* pull initial buffers */
@@ -830,10 +1008,8 @@ int usb_drv_batch_stop(void) {
 
     /* flush endpoint */
     const int pipe = ep_to_pipe_index(batch_ep);
-    const unsigned int mask = pipe2mask[pipe];
 
-    REG_ENDPTFLUSH = mask;
-    while (REG_ENDPTFLUSH & mask);
+    flush_endpoints(pipe2mask[pipe]);
 
     return 0;
 }
@@ -892,7 +1068,7 @@ static void sof_received(void) {
     const int pipe = ep_to_pipe_index(batch_ep);
     const unsigned int mask = pipe2mask[pipe];
     struct queue_head* const qh = &qh_array[pipe];
-    struct transfer_descriptor* const td = (void*)qh->curr_dtd_ptr;
+    struct transfer_descriptor* const td = (void*)USB_CPU_ADDR(qh->curr_dtd_ptr);
     if(td->size_ioc_sts & DTD_ERROR_MASK) {
         logf("td error status=0x%08X", td->size_ioc_sts);
         REG_ENDPTPRIME |= mask;
@@ -944,7 +1120,7 @@ static int prime_transfer(int ep_num, void* ptr, int len, bool send, bool wait)
     while(len>0);
     //logf("starting ep %d %s",ep_num,send?"send":"receive");
 
-    qh->dtd.next_td_ptr = (unsigned int)new_td;
+    qh->dtd.next_td_ptr = USB_BUS_ADDR(new_td);
     qh->dtd.size_ioc_sts &= ~(QH_STATUS_HALT | QH_STATUS_ACTIVE);
 
     REG_ENDPTPRIME |= mask;
@@ -996,7 +1172,17 @@ static int prime_transfer(int ep_num, void* ptr, int len, bool send, bool wait)
 
     if (wait) {
         /* wait for transfer to finish */
+#ifdef USB_FAIL_SOFT
+        if (semaphore_wait(&transfer_completion_signal[pipe], 5*HZ) !=
+            OBJ_WAIT_SUCCEEDED) {
+            qh->wait = 0;
+            flush_endpoints(mask);
+            semaphore_wait(&transfer_completion_signal[pipe], TIMEOUT_NOBLOCK);
+            return -6;
+        }
+#else
         semaphore_wait(&transfer_completion_signal[pipe], TIMEOUT_BLOCK);
+#endif
         if(qh->status!=0) {
             /* No need to cancel wait here since it was done and the signal
              * came. */
@@ -1024,8 +1210,10 @@ pt_error:
 void usb_drv_cancel_all_transfers(void)
 {
     int i;
-    REG_ENDPTFLUSH = ~0;
-    while (REG_ENDPTFLUSH);
+#ifdef USB_ISO_RECV_SLOTS
+    iso_pipe = -1;
+#endif
+    flush_endpoints(~0u);
 
     memset(td_array, 0, sizeof td_array);
     for(i=0;i<USB_NUM_ENDPOINTS*2;i++) {
@@ -1073,7 +1261,7 @@ static void prepare_td(struct transfer_descriptor* td,
     td->reserved |= (pipe << DTD_RESERVED_PIPE_OFFSET);
 
     if (previous_td != 0) {
-        previous_td->next_td_ptr=(unsigned int)td;
+        previous_td->next_td_ptr=USB_BUS_ADDR(td);
         previous_td->size_ioc_sts&=~DTD_IOC;
     }
 }
@@ -1083,11 +1271,31 @@ static void setup_received(void)
     int i;
     /* copy setup data from packet */
     static unsigned int tmp[2];
+#ifdef YPR0N_USB_HW
+    /* While the packet isn't acknowledged the core refuses all else on EP0. So
+     * drop what is left of the last transfer now: afterwards the PC could be
+     * quick enough to get it as the answer to this one. */
+    usb_drv_reset_endpoint(EP_CONTROL, false);
+    usb_drv_reset_endpoint(EP_CONTROL, true);
+    /* Setup lockout is off (USBMODE). The core clears the tripwire when a new
+     * packet arrives while this one is read: then read again. As fsl_udc_irq()
+     * in Samsung's arcotg_udc.ko, which has no limit. */
+    REG_ENDPTSETUPSTAT = EPSETUP_STATUS_EP0;
+    for (i = 0; i < 1000; i++) {
+        REG_USBCMD |= USBCMD_SUTW;
+        tmp[0] = qh_array[0].setup_buffer[0];
+        tmp[1] = qh_array[0].setup_buffer[1];
+        if (REG_USBCMD & USBCMD_SUTW)
+            break;
+    }
+    REG_USBCMD &= ~USBCMD_SUTW;
+#else
     tmp[0] = qh_array[0].setup_buffer[0];
     tmp[1] = qh_array[0].setup_buffer[1];
 
     /* acknowledge packet recieved */
     REG_ENDPTSETUPSTAT = EPSETUP_STATUS_EP0;
+#endif
 
     /* A new SETUP cancels both halves of the old control transfer. Flush
      * only EP0: cancelling storage/HID here would lose unrelated traffic.
@@ -1127,11 +1335,22 @@ static void transfer_completed(void)
         for (dir=0; dir<2; dir++) {
             int pipe = ep * 2 + dir;
             if (mask & pipe2mask[pipe]) {
+#ifdef USB_ISO_RECV_SLOTS
+                if (pipe == iso_pipe) {
+                    iso_received();
+                    continue;
+                }
+#endif
                 struct queue_head* qh = &qh_array[pipe];
 
                 int length=0;
                 struct transfer_descriptor* td=&td_array[pipe*NUM_TDS_PER_EP];
+#ifdef USB_FAIL_SOFT
+                /* at most as many as there are */
+                for(int n=0; n<NUM_TDS_PER_EP && td!=0; n++)
+#else
                 while(td!=(struct transfer_descriptor*)DTD_NEXT_TERMINATE && td!=0)
+#endif
                 {
                     /* It seems that the controller sets the pipe bit to one even if the TD
                      * dosn't have the IOC bit set. So we have the rely the active status bit
@@ -1144,7 +1363,8 @@ static void transfer_completed(void)
                     }
                     length += ((td->reserved & DTD_RESERVED_LENGTH_MASK) -
                         ((td->size_ioc_sts & DTD_PACKET_SIZE) >> DTD_LENGTH_BIT_POS));
-                    td=(struct transfer_descriptor*) td->next_td_ptr;
+                    td=td->next_td_ptr & DTD_NEXT_TERMINATE ? NULL :
+                        (struct transfer_descriptor*) USB_CPU_ADDR(td->next_td_ptr);
                 }
                 if (ep == EP_CONTROL && dir == DIR_IN &&
                     pending_device_address >= 0 &&

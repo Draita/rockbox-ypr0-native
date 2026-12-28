@@ -181,7 +181,8 @@ int plugin_open(const char *plugin, const char *parameter);
  * when this happens please take the opportunity to sort in
  * any new functions "waiting" at the end of the list.
  */
-#define PLUGIN_API_VERSION 287
+#define PLUGIN_API_VERSION_NORMAL 288
+#define PLUGIN_API_VERSION PLUGIN_API_VERSION_NORMAL
 
 /* 239 Marks the removal of ARCHOS HWCODEC and CHARCELL */
 
@@ -616,13 +617,6 @@ struct plugin_api {
     int (*system_memory_guard)(int newmode);
 #endif
     long *cpu_frequency;
-#ifdef HAVE_ADJUSTABLE_CPU_FREQ
-#ifdef CPU_BOOST_LOGGING
-    void (*cpu_boost_)(bool on_off,char*location,int line);
-#else
-    void (*cpu_boost)(bool on_off);
-#endif
-#endif /* HAVE_ADJUSTABLE_CPU_FREQ */
 #endif /* PLATFORM_NATIVE */
 #ifdef HAVE_SCHEDULER_BOOSTCTRL
     void (*trigger_cpu_boost)(void);
@@ -966,12 +960,6 @@ struct plugin_api {
     /* usb */
     bool (*usb_inserted)(void);
     void (*usb_acknowledge)(long id, intptr_t seqnum);
-#ifdef USB_ENABLE_HID
-    void (*usb_hid_send)(usage_page_t usage_page, int id);
-#endif
-#ifdef USB_ENABLE_AUDIO
-    bool (*usb_audio_get_playing)(void);
-#endif
 
     /* misc */
 #if (CONFIG_PLATFORM & PLATFORM_NATIVE)
@@ -1072,6 +1060,22 @@ struct plugin_api {
 #endif
 #ifdef HAVE_SUSPEND
     void (*plugin_atexit)(void (*cleanup)(void));
+#endif
+#ifdef HAVE_LCD_SCANOUT
+    void *(*lcd_get_scanout)(void);
+#endif
+#ifdef USB_ENABLE_HID
+    void (*usb_hid_send)(usage_page_t usage_page, int id);
+#endif
+#ifdef USB_ENABLE_AUDIO
+    bool (*usb_audio_get_playing)(void);
+#endif
+#if defined(SAMSUNG_YPR0N) && defined(HAVE_ADJUSTABLE_CPU_FREQ)
+    /* At the end like every entry which depends on an option here: the table of
+     * a build without it stays as it is, and so do the plugins of that build
+     * which are not in the package (aarhusmap.rock). A plugin of this build is
+     * longer (api_size) and is refused by a build without. */
+    void (*cpu_boost)(bool on_off);
 #endif
 };
 

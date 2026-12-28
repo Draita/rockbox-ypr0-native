@@ -35,6 +35,11 @@
 #include "mmu-imx37.h"
 #include "ramlog.h"
 #include "crash-ypr0n.h"
+#include "marker-ypr0n.h"
+#include "sleep-imx37.h"
+#include "sd-target.h"
+#include "power.h"
+#include "powermgmt.h"
 #include "../../../../kernel/thread-internal.h"
 
 #define CRASH_FILE      ROCKBOX_DIR "/crash.txt"
@@ -46,6 +51,15 @@ static const char started[] = "\nRockbox starts, ";
 static const char next_start[] = "\nnative start";
 static const char saving[] = "crash: saving";
 static const char saved[] = "crash: saved";
+
+static const char forced[] = "forced off";
+static const char log_waits[] = "log: waits";
+static const char log_saving[] = "log: saving";
+static const char log_saved[] = "log: saved";
+static const char log_failed[] = "log: not saved";
+
+#define LOG_FILE        ROCKBOX_DIR "/last-log.txt"
+static bool keep_log;           /* the last session's is worth saving */
 
 static char note[NOTE_MAX + 1];
 static const char *reason;      /* NULL: nothing to tell */
@@ -148,12 +162,30 @@ static int find(const char *text, int from, int end, const char *what)
 
 /* Before anything new goes in the log, which may push out the old. That runs
  * on the few kB of the last start, uncached: some milliseconds. */
+#ifdef YPR0N_IDLE_WFI_SAFE
+static bool reset_in_pause, pauses_on, pauses_to_save;
+
+/* Whatever the reset was. After a freeze it is mostly Power held for long and
+ * a normal start, which the reset reason can't tell from any other. */
+static void look_at_pauses(void)
+{
+    volatile uint32_t *mark = (uint32_t *)UNCACHED_ADDR(PAUSE_ADDR);
+
+    reset_in_pause = *mark == PAUSE_MAGIC;
+    *mark = 0;
+}
+#endif
+
 void crash_look(bool watchdog)
 {
+#ifdef YPR0N_IDLE_WFI_SAFE
+    look_at_pauses();
+#endif
     static const struct { const char *text, *reason; } signs[] =
     {
         { "*PANIC*", "panic" },
         { "*** ", "crash" },
+        { "start: gives up", "the start hung" },
         { "battery: no measurement", "it hung, or the battery could not be measured" },
     };
     const struct ramlog_head *head = ramlog_find();
@@ -174,6 +206,20 @@ void crash_look(bool watchdog)
     end = find(text, from, len, next_start);
     if (end < 0)
         end = len;
+
+    /* All of the log is kept unless Rockbox ended because somebody wanted it
+     * to: after a crash, the watchdog, Power held for long, the reset pin. Also
+     * if the last one could not save it. Not if saving is what went wrong. */
+    if ((complete || len > RAMLOG_TEXT_SIZE / 2) &&
+        (find(text, from, end, log_saving) < 0 ||
+         find(text, from, end, log_saved) >= 0 ||
+         find(text, from, end, log_failed) >= 0))
+        keep_log = find(text, from, end, log_waits) >= 0 ||
+                   find(text, from, end, log_failed) >= 0 ||
+                   find(text, from, end, forced) >= 0 ||
+                   find(text, from, end, "start: gives up") >= 0 ||
+                   (find(text, from, end, "\npower off") < 0 &&
+                    find(text, from, end, "\nrestart") < 0);
 
     for (unsigned int i = 0; i < ARRAYLEN(signs) && at < 0; i++)
     {
@@ -239,8 +285,190 @@ static bool save(void)
 }
 #endif
 
+/* All of the RAM log, in place of the one before */
+static void save_log(void)
+{
+    static char copy[RAMLOG_TEXT_SIZE];
+    bool good = false;
+    int fd = -1;
+
+#ifdef HAVE_GUARDED_WRITES
+    if (sdguard_on())
+    {
+        ramlog_puts(log_saving);
+        /* it may move while the card is busy */
+        int oldlevel = disable_irq_save();
+        const struct ramlog_head *head = ramlog_find();
+        int len = head ? (int)head->length : 0;
+        if (head)
+            memcpy(copy, head + 1, len);
+        restore_irq(oldlevel);
+
+        fd = open(LOG_FILE, O_WRONLY|O_CREAT|O_TRUNC, 0666);
+        if (fd >= 0)
+        {
+            good = write(fd, copy, len) == len;
+            good = close(fd) == 0 && good;
+        }
+        ramlog_puts(good ? log_saved : log_failed);
+    }
+#endif
+    if (fd < 0)
+        ramlog_puts(log_waits);
+}
+
+#ifdef YPR0N_IDLE_WFI_SAFE
+/* On the card from the first pauses to a normal end, for if the memory was
+ * without power in between */
+#define PAUSES_FILE     ROCKBOX_DIR "/cpu-pauses.on"
+
+void cpu_pauses_file(void)
+{
+#ifdef HAVE_GUARDED_WRITES
+    if (!sdguard_on_nowait())
+        return;
+#endif
+    if (file_exists(PAUSES_FILE) == pauses_on)
+        return;
+    if (!pauses_on)
+    {
+        remove(PAUSES_FILE);
+        return;
+    }
+    int fd = open(PAUSES_FILE, O_WRONLY|O_CREAT|O_TRUNC, 0666);
+    if (fd >= 0)
+        close(fd);
+}
+
+int cpu_pauses_start(int setting)
+{
+    static bool done;
+
+    if (done)
+        return setting;
+    done = true;
+    if (setting == CPU_PAUSES_NOT_NOW)
+        setting = CPU_PAUSES_ON;
+    if (setting != CPU_PAUSES_ON)
+        return setting;
+    if (reset_in_pause)
+    {
+        ramlog_puts("idle: the player was reset in a pause of the CPU. The "
+                    "setting is off now");
+        pauses_to_save = true;
+        return CPU_PAUSES_OFF;
+    }
+    if (file_exists(PAUSES_FILE))
+    {
+        ramlog_puts("idle: no normal end the last time, so no pauses until "
+                    "the next start");
+        return CPU_PAUSES_NOT_NOW;
+    }
+    return setting;
+}
+
+void cpu_pauses_set(int setting)
+{
+    bool on = setting == CPU_PAUSES_ON;
+
+    imx37_idle_allow(on);
+    if (on != pauses_on)
+    {
+        pauses_on = on;
+        cpu_pauses_file();
+    }
+}
+
+bool cpu_pauses_to_save(void)
+{
+    bool save = pauses_to_save;
+    pauses_to_save = false;
+    return save;
+}
+#endif
+
+#define LINES_FILE      ROCKBOX_DIR "/native-log.txt"
+#define LINES_OLD       ROCKBOX_DIR "/native-log-old.txt"
+#define LINES_MAX       0x100000
+
+#ifndef YPR0N_BUILD
+#define YPR0N_BUILD     0
+#endif
+
+/* What is new in the RAM log goes behind the same file that LightROM keeps, so
+ * that it can be read without starting that. By a thread, with a good battery;
+ * what goes wrong is left. */
+void native_log_save(void)
+{
+#ifdef HAVE_GUARDED_WRITES
+    static char copy[RAMLOG_TEXT_SIZE];
+    static uint32_t saved;
+
+    if (!battery_level_safe() || !sdguard_on() || ramlog_total == saved)
+        return;
+
+    int oldlevel = disable_irq_save();
+    const struct ramlog_head *head = ramlog_find();
+    int len = head ? (int)MIN(head->length, ramlog_total - saved) : 0;
+    if (len > 0)
+        memcpy(copy, (const char *)(head + 1) + head->length - len, len);
+    uint32_t total = ramlog_total;
+    restore_irq(oldlevel);
+    if (len <= 0)
+        return;
+
+    int fd = open(LINES_FILE, O_WRONLY|O_CREAT|O_APPEND, 0666);
+    if (fd >= 0 && lseek(fd, 0, SEEK_END) > LINES_MAX)
+    {
+        close(fd);
+        remove(LINES_OLD);
+        if (rename(LINES_FILE, LINES_OLD) < 0)
+            return;
+        fd = open(LINES_FILE, O_WRONLY|O_CREAT|O_APPEND, 0666);
+    }
+    if (fd < 0)
+        return;
+
+    struct tm *tm = get_time();
+    fdprintf(fd, "\n=== %s native %s, build %d, %04d-%02d-%02d %02d:%02d, "
+             "%d mV\n", saved ? "the same start," : "a start of",
+             RBVERSION, YPR0N_BUILD, tm->tm_year + 1900, tm->tm_mon + 1,
+             tm->tm_mday, tm->tm_hour, tm->tm_min, _battery_voltage());
+    bool good = write(fd, copy, len) == len;
+    if (close(fd) == 0 && good)
+        saved = total;
+#endif
+}
+
+void crash_switch_off(void)
+{
+#ifdef YPR0N_IDLE_WFI_SAFE
+    pauses_on = false;
+    cpu_pauses_file();
+#endif
+    native_log_save();
+    if (sd_ypr0n_errors())
+        save_log();
+}
+
+#ifdef YPR0N_BACKGROUND_CHECK
+/* The check is over: now the log can be written, if writing is on */
+void crash_log_checked(void)
+{
+    if (keep_log)
+    {
+        keep_log = false;
+        save_log();
+    }
+}
+#endif
+
 void crash_report(void)
 {
+#ifndef YPR0N_BACKGROUND_CHECK
+    if (keep_log)       /* with the background check: crash_log_checked() */
+        save_log();
+#endif
     if (!reason)
         return;
 

@@ -259,6 +259,9 @@ void reset_runtime(void);
 void update_runtime(void);
 void zero_runtime(void);
 void settings_load(void) INIT_ATTR;
+#ifdef YPR0N_BACKGROUND_CHECK
+void settings_rename_temps(void);   /* what settings_load() could not do yet */
+#endif
 bool settings_load_config(const char* file, bool apply);
 
 void status_save(bool force);
@@ -821,12 +824,12 @@ struct user_settings
        version. */
     /* new stuff to be added at the end */
 
-#ifdef USB_ENABLE_HID
+#if defined(USB_ENABLE_HID) && !defined(SAMSUNG_YPR0N)
     bool usb_hid;
     int usb_keypad_mode;
 #endif
 
-#if defined(USB_ENABLE_AUDIO) || defined(HAVE_HOST_USB_AUDIO)
+#if (defined(USB_ENABLE_AUDIO) || defined(HAVE_HOST_USB_AUDIO)) && !defined(SAMSUNG_YPR0N)
     int usb_audio;
 #endif
 
@@ -956,6 +959,18 @@ struct user_settings
     /* at the end for the same reason */
     bool sleep_on_power; /* the power button suspends the player */
     int sleep_mode; /* 0=standby, 1=mem; YP-R0 native: 0=doze, 1=wait, 2=stop */
+#endif
+#if defined(USB_ENABLE_HID) && defined(SAMSUNG_YPR0N)
+    /* at the end as well: with the USB sound card these are there, and in the
+     * middle they moved every field after them, for plugins built without */
+    bool usb_hid;
+    int usb_keypad_mode;
+#endif
+#if defined(USB_ENABLE_AUDIO) && defined(SAMSUNG_YPR0N)
+    int usb_audio;
+#endif
+#ifdef YPR0N_IDLE_WFI_SAFE
+    int cpu_pauses;
 #endif
 };
 

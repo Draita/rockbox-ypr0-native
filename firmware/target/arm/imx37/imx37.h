@@ -23,8 +23,8 @@
 /* Freescale i.MX37. Addresses, interrupt numbers and clock gates as in
  * Freescale's Linux 2.6.24 BSP (mx37.h, crm_regs.h, clock.c, mx37_pins.h).
  *
- * The internal flash controller is left out on purpose: no driver may touch
- * it, and it is not mapped either (mmu-imx37.c). */
+ * The internal flash controller is only here and mapped (mmu-imx37.c) in a build
+ * with YPR0N_FLASH_READ: only nfc-imx37.c may touch it, and only to read. */
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
@@ -137,6 +137,11 @@
 #define AUDMUX_BASE_ADDR    0xe3fd0000
 #define M4IF_BASE_ADDR      0xe3fd8000 /* not mapped */
 #define ESDCTL_BASE_ADDR    0xe3fd9000 /* mapped read only */
+#ifdef YPR0N_FLASH_READ
+#define NFC_AXI_BASE_ADDR   0x7fff0000 /* page buffer and commands */
+#define NFC_IP_BASE_ADDR    0xe3fdb000 /* settings, */
+#define NFC_IP_MAP_ADDR     0x7fff2000 /* only there: see mmu_flash_open() */
+#endif
 
 /** Interrupts (TZIC) **/
 #define INT_SDHC1           1
@@ -188,6 +193,16 @@
 #define L2_CACHE_CLEAN_WAY_REG      0x7bc
 #define L2_CACHE_CLEAN_INV_LINE_REG 0x7f0
 #define L2_CACHE_CLEAN_INV_WAY_REG  0x7fc
+
+/** USB, for usb-drv-arc.c **/
+#define USB_BASE            OTG_BASE_ADDR
+#define USB_NUM_ENDPOINTS   3 /* what storage needs; usb-ypr0n.c asks the core */
+/* Lists that the core reads and writes itself: in uncached RAM, as it sees
+ * neither L1 nor L2. It gets physical addresses. */
+#define USB_QHARRAY_ATTR    __attribute__((section(".ncbss"),nocommon,aligned(2048)))
+#define USB_DEVBSS_ATTR     __attribute__((section(".ncbss"),nocommon))
+#define USB_BUS_ADDR(a)     ((unsigned int)addr_virt_to_phys((unsigned long)(a)))
+#define USB_CPU_ADDR(a)     ((a) + NOCACHE_BASE)
 
 /** Pads for iomux_set(). IOMUX_PAD(offset of mux register, offset of pad
  *  control register or 0). The flash and memory bus pads are left out. **/

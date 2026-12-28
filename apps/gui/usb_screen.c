@@ -27,6 +27,9 @@
 #endif
 #include "lang.h"
 #include "usb.h"
+#if defined(YPR0N_USB_HW)
+#include "guarded_writes.h"
+#endif
 #if defined(HAVE_USBSTACK)
 #include "usb_core.h"
 #ifdef USB_ENABLE_HID
@@ -43,6 +46,12 @@
 #include "icons.h"
 
 #include "bitmaps/usblogo.h"
+#ifdef YPR0N_USB_AUDIO
+#include "sound.h"
+#include "usbstack/usb_audio.h"
+#include "statusbar-skinned.h"
+#include "crash-ypr0n.h"
+#endif
 
 #ifdef HAVE_REMOTE_LCD
 #include "bitmaps/remote_usblogo.h"
@@ -75,6 +84,35 @@ static void draw_usb_keypad_mode(struct viewport *title)
 }
 #endif /* USB_ENABLE_HID */
 
+#if defined(YPR0N_USB_AUDIO) && defined(USB_ENABLE_HID)
+/* As a sound card: the volume of the player under the keypad mode. The PC sets it. */
+static void draw_usb_volume(struct viewport *title)
+{
+    static int shown;
+    static bool was_active;
+    bool active = usb_audio_get_active();
+    int vol = active ? usb_audio_get_cur_volume() : 0;
+
+    if (!global_settings.usb_hid || (active == was_active && (!active || vol == shown)))
+        return;
+    was_active = active;
+    shown = vol;
+
+    struct screen *screen = &screens[SCREEN_MAIN];
+    struct viewport v = *title;
+    v.y += v.height;
+    if (v.y + v.height > screen->lcdheight)
+        return;
+    v.flags |= VP_FLAG_ALIGN_CENTER;
+    struct viewport *last_vp = screen->set_viewport(&v);
+    screen->clear_viewport();
+    if (active)
+        screen->putsf(0, 0, "%d %s", vol, sound_unit(SOUND_VOLUME));
+    screen->update_viewport();
+    screen->set_viewport(last_vp);
+}
+#endif
+
 static void handle_usb_events(struct viewport *title)
 {
 #if CONFIG_STORAGE_HAS(MMC) && !defined(SIMULATOR)
@@ -102,8 +140,22 @@ static void handle_usb_events(struct viewport *title)
             send_event(GUI_EVENT_ACTIONUPDATE, NULL);
             button = button_get_w_tmo(HZ/2);
         }
+#if defined(YPR0N_USB_HW) && defined(HAVE_GUARDED_WRITES)
+        /* the message is for the screens after this one */
+        static bool writes_off;
+        if (button == SYS_WRITES_OFF)
+            writes_off = true;
+        if (button == SYS_USB_DISCONNECTED && writes_off)
+        {
+            writes_off = false;
+            sdguard_stopped();
+        }
+#endif
         if (button == SYS_USB_DISCONNECTED)
             return;
+#if defined(YPR0N_USB_AUDIO) && defined(USB_ENABLE_HID)
+        draw_usb_volume(title);
+#endif
         if (button == SYS_CHARGER_DISCONNECTED)
             reset_runtime();
 
@@ -191,6 +243,9 @@ static void usb_screen_fix_viewports(struct screen *screen,
             font_getstringsize(str(langid), NULL, NULL, title->font);
             langid = keypad_mode_name_get(i++);
         }
+#ifdef YPR0N_USB_AUDIO
+        font_getstringsize("-0123456789 dB", NULL, NULL, title->font);
+#endif
     }
 #endif
 }
@@ -277,7 +332,18 @@ void gui_usb_screen_run(bool early_usb, intptr_t seqnum)
     }
     usb_acknowledge(SYS_USB_CONNECTED_ACK, seqnum);
     usb_screens_draw(usb_screen_vps_ar);
+#ifdef YPR0N_USB_AUDIO
+    /* Each time the screen was drawn the sound card lost some 16 ms. The volume
+     * has its own place on it, the clock and the battery can wait. */
+    const bool sound_card = usb_as_sound_card();
+    if (sound_card)
+        sb_skin_set_update_delay(HZ*60);
+#endif
     handle_usb_events(title);
+#ifdef YPR0N_USB_AUDIO
+    if (sound_card)
+        sb_skin_set_update_delay(DEFAULT_UPDATE_DELAY);
+#endif
 
 #if defined(USB_ENABLE_HID)
     if (global_settings.usb_hid)
@@ -308,6 +374,10 @@ void gui_usb_screen_run(bool early_usb, intptr_t seqnum)
         viewportmanager_theme_undo(i, false);
     }
 
+#ifdef YPR0N_USB_AUDIO
+    if (sound_card)
+        native_log_save();
+#endif
     pop_current_activity();
 #ifdef SIMULATOR
     in_usb_screen = false;

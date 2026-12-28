@@ -5,7 +5,9 @@ brings back the normal system.
 
 ## Safety rules (no exceptions)
 1. No code for the internal flash: no access to the NFC at 0x7FFF0000 or
-   0xE3FDB000, no driver, no "disabled" code.
+   0xE3FDB000, no driver, no "disabled" code. One exception, off by default and
+   only for reading: `-DYPR0N_FLASH_READ`, see YPR0-FLASH.md. Nothing that
+   programs or erases, in any build.
 2. Power chip (AS3543): every write goes through `pmu_write()` in
    `ascodec-ypr0n.c`, which has a fixed list of register, sub-register and
    allowed values. Everything else is refused and logged. Never on the list:
@@ -17,20 +19,36 @@ brings back the normal system.
    itself, not in the menu or test program, only if register 0x20 was read
    twice as 0x61, and written only if it is different.
    One more, in the menu and Rockbox but not in the test program: the charging
-   current. `charger_write()` changes 0x19.1 from 0x5c (MBoot: 4.20 V, 350 mA)
-   to 0x0c (Linux without a cable: 4.20 V, 55 mA), once at the start, on chip
-   0x61 only. It isn't on the list, so anything else for 0x19 is still refused.
-   Any other old value is left alone, and nothing is tried again. A cable
-   plugged in later charges with 55 mA; Linux would go back to 350 mA.
+   current, 0x19.1, on chip 0x61 only. `charger_write()` takes three values, all
+   4.20 V and all written by Samsung's r0pmu.ko: 0x0c (55 mA), 0x5c (350 mA) and
+   0x5d (off). It isn't on the list, so anything else for 0x19 is refused. An old
+   value that isn't one of the three is left alone (after a write of ours that
+   went wrong: 0x5d or 0x0c over it), and each write is read back.
+   - Both start with 0x0c (MBoot leaves 0x5c). The menu writes nothing else.
+   - Rockbox (`charger_step()`, powermgmt-ypr0n.c): 0x5c when the cable is in for
+     about 3 s, a PC or a charger, as Samsung does; at most once in 10 s.
+   - 0x5d when the chip says "full" for a minute without a break, after 3 h 48 min
+     of charging (CHARGE_LIMIT), or when something can't be read or written. The
+     chip doesn't stop by itself (AS3543 datasheet 1.11, page 40). 0x5c again only
+     after the cable was out; the time starts again after a minute without it.
+   - 0x0c when the cable is out, and before switching off while it charges.
+   - If 0x5d or 0x0c fails it is tried again every 10 s. 0x5c never is.
+   - A restart goes through MBoot, which writes 0x5c. LightROM leaves it so.
 3. PLLs, CPU speed and voltage (GPIO1_9), and the memory controller (ESDCTL)
    are left as found. Clock gates may be switched on, and off only for clocks
    a driver switched on itself.
+   The other exception is a build with `-DYPR0N_CPUFREQ`, see "CPU speed and
+   voltage": there `cpufreq-imx37.c`, and nothing else, switches between the
+   two points of Samsung's kernel.
    The one exception among the CCM's shared registers: CCDR bit 17 only (IPU
    handshake mask), when the display clock goes on or off and in sleep levels
    2 and 3, in the same order as Samsung's kernel: clock on (0xC0023E64), then
    the bit cleared (0xC002591C); clock off (0xC0023E90), then the bit set
    (0xC0025944). Only `ccm_ipu_handshake()` writes CCDR, and it can't change
    another bit.
+   One more, only in a build with `-DYPR0N_USB` (or `_PROBE`): bit 5 of PLL3's
+   control register, by `pll3_run()` in `usb-ypr0n.c`, and bit 26 of CSCMR1, only
+   from 1 to 0, by `phy_to_crystal()` there, see "USB".
 4. SD card: read only, unless `/.rocknative/allow-writes` is on the card at the
    start. Without it no write command is sent. The write path is not in the
    test program, and a build with `-DYPR0N_SD_READONLY` has none at all. See
@@ -89,7 +107,7 @@ is APX=1, AP=01 (ARM1176 manual, table 6-1: privileged read only) and XN.
 | variables, stacks, screen memory, hardware | yes | no |
 | audio, codec and plugin buffer | yes | yes: plugins, codecs, overlays, gpSP's translated code |
 | the same RAM through the uncached map | yes, but code and constants are not in it | no |
-| PLLs, memory controller | no | no |
+| PLLs (but PLL1 with `-DYPR0N_CPUFREQ`), memory controller | no | no |
 | flash controller, fuses, all that isn't used | not mapped | |
 
 A refused access ends on the crash screen with address and reason ("protected"
@@ -106,14 +124,19 @@ seconds. The file starts again when it is over 32 kB. A crash while saving isn't
 tried a second time. A pulled battery or a held Power button may clear the RAM,
 and then there is nothing to tell. A hang with interrupts off has no address.
 
+`/.rocknative/last-log.txt` is the whole RAM log, written over each time: at the
+next start after any end that wasn't a normal switch-off (crash, watchdog, reset
+pin, forced by Power), and at a normal switch-off if the card had errors (`sd:`
+lines). If the card can't be written then, the start after it tries again.
+
 This is against mistakes, not against somebody who wants to get around it:
 - Plugins and codecs have full rights. Code that sets TTBR0, DACR or SCTLR on
   purpose switches it off.
 - DMA doesn't go through the MMU. Two engines are mapped whose registers take any
   address: the IPU's IDMAC (screen) and the DMA in eSDHC1 (not used, the card
   goes through the data port; eSDHC2 and 3 are in the same megabyte, without a
-  clock). They reach all of RAM, page tables and code included. The SDMA too, but
-  it is only mapped in a build with `-DPCM_YPR0N_SDMA`. USB isn't mapped.
+  clock). In a build with `-DYPR0N_USB` the USB core is a third. They reach all of RAM, page tables and code included. The SDMA too, but
+  it is only mapped in a build with `-DPCM_YPR0N_SDMA` or `-DYPR0N_SD_DMA`.
 - The registers that must be writable can still get wrong values. The list of
   the power chip can't be changed, but code that drives I2C2 itself passes it by.
 - Before `crt0.S` switches the MMU on nothing is protected.
@@ -172,8 +195,84 @@ Each is a separate start menu entry and proves only itself.
    the core's power off) is code that Samsung wrote but never ran here.
 6. Rockbox.
 
+A test program built with `-DYPR0N_USB_PROBE` does something else instead of any
+stage from 1 on: see "USB".
+
 Every stage writes its results to the RAM log. The next Linux start copies it
 to `/mnt/media0/native-log.txt`.
+
+## CPU speed and voltage
+Off by default: only a build with `make EXTRA_DEFINES=-DYPR0N_CPUFREQ` has it.
+It needs its own plugins and refuses those of another build. Rockbox then runs
+at 200 MHz and 0.85 V, and at 532 MHz and 1.05 V while it is boosted: while it
+starts, for a second after a button, when it reads from the card, and when the
+decoded sound runs low. `cpufreq-imx37.c`:
+- Up: voltage, 300 us, PLL1. Down: PLL1, voltage. Never fast unless GPIO1
+  has the pin set, never the low voltage unless the CPU is at 200 MHz.
+- The CPU has 24 MHz while the PLL locks, about 0.1 ms. Interrupts are off then,
+  or they would come too late for the sound's FIFO, which it fills itself
+  (unless the SDMA does).
+- Only the CPU runs from PLL1. If any clock is not as expected it does nothing.
+- A PLL that doesn't lock within 10 ms: back to 532 MHz, and no more switching.
+  If that doesn't lock either the CPU stays on the 24 MHz crystal.
+- Crash (right after the interrupts are off, before the report), restart (before
+  the card and USB steps), the "battery can't be measured" restart (before its
+  10 s wait), power off, and 7 seconds before the watchdog restarts the player:
+  high point first. A hang with interrupts off can't do that.
+- Sleep starts from the high point.
+
+On the player the test program passed: 200 MHz at 0.85 V for 25 seconds and 200
+times down and up. Rockbox itself has only run this way in the emulator.
+
+Read in the kernel, and seen when it ran in the emulator:
+- Two points (table at 0xC022E578): 532 MHz at 1.05 V and 200 MHz at 0.85 V.
+  `mx37_set_gp_voltage` (0xC00281B0) only drives GPIO1_9: low up to 0.85 V.
+- `set_cpu_freq` (0xC0036084). Up: GPIO1_9 high, wait 100 us, then the speed.
+  Down: the speed, then GPIO1_9 low, no wait.
+- The speed (`_clk_cpu_set_rate`, 0xC0025CAC to 0xC0025D1C): CCSR bit 2 on,
+  PLL1 DP_CTL, DP_OP, DP_MFD and DP_MFN written, restart, wait for the lock
+  without a limit, CCSR bit 2 off. No divider, bus or L2 register.
+- Compared with this by an auditor: the same order up and down, the same pin,
+  and the kernel's default governor is `ondemand`, so it too runs low when idle.
+  The 100 us wait is nominal; at 200 MHz the kernel's loop really takes about
+  266 us, so here it is 300 us.
+- 200 MHz by a divider of the 532 MHz isn't something this kernel does, so it
+  is not known to be safe at 0.85 V.
+
+## Sound by the SDMA
+Off by default: `-DPCM_YPR0N_SDMA`. Otherwise the CPU fills the FIFO of SSI2 from
+its interrupt, some 21,800 times per second. With it the SDMA does, and there is
+one interrupt per buffer: 43 per second, as the mixer's blocks are then 1024
+frames, the size of the hosted version. **Not tried on a player yet.** It was
+written along with the interrupt, which was the safer start, and stayed off.
+
+What Samsung's kernel does, and `pcm-ypr0n.c` too:
+
+| What | Value | Kernel |
+|---|---|---|
+| Access to SSI2 for CPU and SDMA | SPBA + 0x14 = 5 | 0xC000BE3C-0xC000BE44 |
+| Context switching | dynamic, CONFIG = 3 | `iapi_Init` 0xC003327C |
+| Channel, priority, request | 31, 2, 25 | table entry at 0xC022E2D8 |
+| Script | 961 of the ROM, memory to the shared bus | `mxc_sdma_get_script_info` 0xC00269EC |
+| Bytes per request | 4 | same entry |
+| FIFO asks when | 4 words are free (SFCSR 0x00640064) | `imx_ssi_startup` 0xC0183000 |
+| Waiting descriptors | two periods at the start, one more after each | `imx_pcm_trigger` 0xC018217C, `audio_dma_irq` 0xC01822DC |
+
+- Rockbox has the next buffer only when this one has been read, and the FIFO lasts
+  91 us. So the last 128 frames (2.9 ms, at most half) of each buffer are copied, and the
+  interrupt comes when the rest has been read: it may be that late. That is also
+  enough for `YPR0N_CPUFREQ`, which has interrupts off for 0.1 ms.
+- The buffer is cleaned from the caches first. The descriptors and copies are not
+  cached.
+- It goes back to the interrupt, until the next start, when: the SDMA can't be set
+  up, its descriptor has an error, a buffer isn't read 50 ms after it should have
+  been, or the FIFO ran dry three times. The log says "sound: no DMA any more" and why.
+- After a crash nobody gives it a next buffer: it stops after what it has, within
+  50 ms with the mixer's blocks, and the watchdog's or MBoot's reset ends it.
+- With other options: the card's SDMA channel is 30 with priority 1, so the sound
+  goes first. Both are set up with interrupts off, as the sound card's sound starts
+  from the USB interrupt. SDMA and SPBA keep their clock gates. With `YPR0N_BUS_LOW` the SDMA
+  has a 25 MHz bus, as in LightROM while it plays with the screen off.
 
 ## Sleep in Rockbox
 Off by default: Settings, General Settings, System, "Sleep Instead of Power
@@ -181,9 +280,30 @@ Off". Then holding Power sleeps, a tap on Power wakes, and System gets a Power
 Off item. The shared part is `sleep_player()` in `apps/misc.c`, the same as in
 the hosted version. Idle power off, the sleep timer and a low battery still
 switch the player off.
-- Levels, `sleep mode` in config.cfg: `doze` (level 1, the default), `wait`
-  (2) and `stop` (3). They are `imx37_sleep()`'s levels. Use 2 and 3 only
-  after stage 5 has proved them on the player.
+- Levels, `sleep mode` in config.cfg: `doze` (level 1), `wait` (2) and `stop`
+  (3, deep sleep). They are `imx37_sleep()`'s levels. Level 3 passed its test
+  on the player once the L2 cache was switched off properly (sleep-fix), but
+  only a build with `-DYPR0N_DEEPSLEEP` has it, and there it is the default.
+  In any other build `sleep mode: stop` means `doze`, which is the default.
+- Switching off with the setting on: hold Power and Back together for as long
+  as Power alone takes to sleep (about 2 seconds). It is the normal clean
+  switch-off of the System menu (`sys_power_off_button()` calls
+  `sys_poweroff()`: settings and position saved, card finished) and it wins
+  over a sleep, in whichever order the buttons went down: button.c counts from
+  the last change of the buttons. With the setting off Power alone already
+  switches off, so nothing changes. With the cable in nothing happens, as for
+  Power alone. If Power is still down when `power_off()` gets to the power chip
+  it waits for the release, at most 3 seconds. Where Back quits on its own key
+  press (some plugins) the plugin ends first and the switch-off goes on.
+- If level 2 or 3 is refused or fails, it sleeps at level 1 and logs why.
+- After 2 days asleep, counted by the SRTC, the player switches off. A round in
+  which the SRTC makes an impossible jump counts as the time its alarm was set
+  for. If the alarm never comes in level 3, the watchdog restarts the player
+  within 128 s.
+- Playback stops before the sleep and doesn't start by itself afterwards:
+  "Resume Playback" goes on at the same place.
+- The log says "really slept" only if the clocks prove it: in level 3 the GPT
+  must stand still while the SRTC runs, for at least 5 seconds.
 - Order: radio and playback stop, settings saved, button released (at most
   15 s, else refused), card, sound and screen off, sleep. Back in reverse.
 - The hardware watchdog keeps running. The CPU wakes about every minute to feed
@@ -241,6 +361,7 @@ In the order of the first access:
 | AUDMUX | 0xE3FD0000 | none | - | - |
 | SSI2 | 0xC0014000 | CCGR3.CG9, CG10, CCGR5.CG1 | 0, 0, 3 | `audio_ypr0n_init()` |
 | SDMA | 0xC3FB4000 | CCGR5.CG0, CG1 | 3, 3 | `sdma_init()` |
+| USB OTG, only with `-DYPR0N_USB` | 0xC3FD4000 | CCGR0.CG6 (PHY), CCGR2.CG11, CCGR1.CG0, CCGR2.CG12 (first 0.1 s) | 0, 0, 1, 0 | `core_on()` in `usb-ypr0n.c` |
 | ESDCTL, only read, sleep level 3 | 0xE3FD9000 | none | - | - |
 | SRTC, sleep | 0xC3FA4000 | CCGR4.CG13 | 3 | `imx37_sleep()` |
 
@@ -287,7 +408,8 @@ Neither source switches a supply or a clock for the chip, nor does this driver.
 
 Rules:
 - The chip is held in reset except while the radio is in use, and during the
-  0.4 s at start in which `si4700_init()` looks for it. `audio_ypr0n_close()`
+  0.4 s at start in which `si4700_init()` looks for it (with `-DYPR0N_FAST_START` in a thread, while
+  the main thread reads the card). `audio_ypr0n_close()`
   puts it back, so that covers power off and sleep. Panics, exceptions, restarts
   and the lost battery measurement do it with `gpio_radio_off()`.
 - Every transfer has the time limits of `i2c-imx37.c`. After an error the bus is
@@ -315,7 +437,8 @@ receiving side of SSI2 with its own SDMA channel, and card writes.
 
 ## Writing to the card
 Only if the file `/.rocknative/allow-writes` is there at the start. Otherwise no
-write command is sent. The test program can't write, nor can a build with
+write command is sent. A PC has the same condition, but then the whole card, see
+"USB". The test program can't write, nor can a build with
 `-DYPR0N_SD_READONLY`.
 
 What may change: files and folders in `/.rocknative`, and in `/Playlists` if
@@ -332,6 +455,13 @@ Four layers, each of which refuses on its own:
 3. `sdmmc_host.c`: writes only come from the guard.
 4. `sd-ypr0n.c`: the command filter. CMD24 and CMD25 pass, erase, lock, CSD,
    CID and write protect commands never do.
+
+The check stops after 20 s: then nothing is written, and the screen says so.
+It takes 2.7 s for a card of 64 GB in the emulator with `-DYPR0N_FAST_START`. 1.9 s of that is
+reading both FATs, 15 MB. They have to be compared, so only a faster clock for
+the card would shorten it much. The first FAT stays in RAM until the check is
+over, to follow the chains without the card. If there is no room for it (four
+bytes per cluster) the chains are read again, with the same result.
 
 Each write: status, CRC, busy with a time limit, CMD13. FAT and folder sectors
 are read back. At most three tries, then writing is off until the next start,
@@ -401,6 +531,177 @@ After two builds that were cut off (`database_tries.tcd` has a byte for each) it
 says so once and leaves it to the user. A press leaves the screen that counts the
 files, also at the start. The build then goes on in the background.
 
+## Speed of the card
+Debug menu, "SD card speed": reading in pieces of 128 and 32 kB and small ones
+anywhere on the card, each with the share of the CPU that nobody else could have.
+Select then writes a file of 8 MB in `/.rocknative` like any other, compares it and
+removes it. The results are in the RAM log too.
+
+Four options, all off, for `make EXTRA_DEFINES="-D... -D..."`. The first three are
+for reading only; writing always goes at 25 MHz or less, by the CPU.
+
+| Option | What | Falls back when |
+|---|---|---|
+| `YPR0N_SD_IRQ` | sleeps until the card has the first block, instead of looking all the time | never |
+| `YPR0N_SD_DMA` | the SDMA moves 8 blocks or more, the CPU sleeps; includes the first | wrong data in the check, a request that isn't served, a descriptor that isn't done |
+| `YPR0N_SD_HIGH_SPEED` | up to 50 MHz (47.5 after Linux) | the card says it can't, wrong data in the check, any CRC error or time-out at that speed |
+| `YPR0N_SD_WRITE_POLL` | asks every 0.1 ms, not every tick, if a write is stored, for the first 10 to 20 ms | - |
+
+What falls back stays off until the next start of Rockbox, and the read that failed
+is done again. Each time a card is started `esdhc_check_card()` reads 128 kB at
+25 MHz by the CPU, then by DMA, then faster, both in 8 commands of 8 blocks and one
+of 256, partly to odd addresses. It compares the CRC-32 of each block and the bytes
+around the buffer. No two blocks may be equal, or swapped ones would not be seen:
+it takes the start of the FAT, else of the files, else one of five places further on.
+If all of those have equal blocks (an empty card) there is no DMA.
+
+**Why they stay off.** Tested in the emulator (card cub, an emulated card that fails
+every 4th read, `SDEVERY=4`, builds of pkg3 with one option each, 58 s):
+
+| Build | Menu reached after | Result |
+|---|---|---|
+| pkg3 with CPUFREQ, no SD option | 11.1 s | ok |
+| `YPR0N_SD_IRQ` | 11.8 s | ok |
+| `YPR0N_SD_WRITE_POLL` | 11.1 s | ok |
+| `YPR0N_SD_HIGH_SPEED` | 21.3 s | "writing off: the check took too long" |
+| `YPR0N_SD_DMA` | never | "No partition found"; the log repeats `sd: cmd18 .. n256 error -2` |
+| all four | never | the same as DMA |
+
+With DMA the check read of 256 blocks fails again each time, and the card is not
+started at all, instead of falling back to reading by the CPU. Until that is
+understood on a real card, DMA and HIGH_SPEED are not in a package. They also gain
+nothing for USB: with the emulated PC (63 kB writes of 2 MB, the card busy for
+0.7, 3, 10, 12 or 25 ms per write command) every option and all four together give
+the same speed as no option (5671, 4662, 3066, 2790, 1757 KB/s), and 7975 KB/s
+for reads. The time is the card's. `YPR0N_SD_WRITE_POLL` was only a guess that the
+wait for a write was lost to the tick; the emulator does not tell, and the USB log
+line below is there to show what a real card does.
+
+## USB session log line
+
+Every build with `YPR0N_USB` counts what a USB session does and writes two lines
+to the RAM log when the cable is pulled (`usb 1631 ms: wr ...` and `usb: rd ...`).
+They go to `last-log.txt` the way the rest of the log does; nothing is written to
+the card for them, and nothing during the session. The counters are plain
+integers, changed in the USB thread. Time is `usec_timer()`.
+
+* `wr N cmds K kB`: calls to the card for writing (up to 64 kB each), and the kB
+  in them.
+* `card busy`: from the last data word of a write command until the card is ready
+  (the end of the data, the stop command, and the status asks): total ms, longest,
+  and how many took under 1, 1 to 10, 10 to 30, over 30 ms. This is the card
+  programming what it was given.
+* `card data`: the rest of the time inside the write calls: commands, the CPU
+  moving the data, the guard.
+* `pc data`: time the driver had nothing to do while a write waited for data.
+* `not on 64 kB`, `under 16 kB`: calls whose first sector is not a multiple of
+  128, and calls of fewer than 32 sectors.
+* `rd`: the same for reads: calls, kB, ms in the calls to the card, ms the driver
+  waited for the PC to take the data, and the two counts.
+* `other waits`: time between commands. `in the driver`: all time inside the
+  driver's handler, the calls to the card included.
+
+In one session: the time of the session is `pc data` + `pc takes` + `other waits` +
+`in the driver`, and `in the driver` holds the write calls (`card busy` + `card
+data`) and the read calls.
+
+After a session in which the PC wrote and read 1 MB or more together, the two
+lines are also appended to `/.rocknative/usb-speed.txt`, by `usb_card_back()` once
+the card is mounted again and `sdguard_on()` says the check after the PC was good
+(it waits for the check). Nothing is written if writing is off, the card was
+pulled or changed, or the session moved less. The file starts again when it is
+over 16 kB.
+
+DMA only goes to variables and to what is above the image (audio, codec and plugin
+buffer), other buffers are filled by the CPU.
+
+- Clock: Samsung's driver may go to 52 MHz (platform data 0xC022EA58) and puts the
+  card in high speed mode (CMD6), but the clock before the controller is 18 MHz,
+  so nobody ran the slot faster before `stage_sd()` did, 8 MB at 47.5 MHz. The
+  pads are Samsung's and the same for every speed.
+- A write lowers the clock to 25 MHz first and it stays there until 2 s after the
+  last one, so what is read back is read slowly. The card stays in high speed mode:
+  under Linux it is written to like that too.
+- DMA as in Samsung's kernel: script 892 of the ROM, request 20, 512 bytes each
+  (0xC022DF4C), WML 128 words (0xC0156538), 32 kB in a descriptor, and in IRQSTATEN
+  the bits 0x38 off meanwhile (0xC0155388). The controller's own DMA is not used.
+- New accesses: SDMA registers 0xC3FB4000 (mapped only then), SPBA 0xC003C004 = 5
+  if it isn't (BSP, `spba_take_ownership(SPBA_SDHC1)`), IRQSIGEN of eSDHC1 and
+  interrupt 1.
+- After an error the channel is stopped and 1 ms waited before the buffer is given
+  back: a script that runs ends its 512 bytes.
+- Not done on purpose: DMA for writing, ACMD23 (what isn't written yet would be
+  undefined after a power cut), a watermark below a block (an early "ready" would be
+  wrong data without a CRC error).
+
+## USB
+**Not tried on a player yet**, only in an emulator with a simulated PC. Off unless built with
+`make EXTRA_DEFINES=-DYPR0N_USB`. Without that define nothing of it is in the
+image. The card is then a drive for a PC; keyboard, sound, serial and setting the
+clock from the PC are left out.
+
+What happens:
+1. The cable (GPIO1_26, 0.15 s without a change). Then chip 0x25 is asked for its
+   register 0x0A, nothing else, and nothing is written to it: 0x40 is a charger,
+   and that is all. 0x04 is a PC. Anything else after 2 s: it is tried, and given
+   up if no PC resets the bus in 10 s.
+2. Clocks and PHY (`usb-ypr0n.c`), in the order recorded from Samsung's kernel.
+   Music plays on until the PC wants the drive.
+3. Rockbox saves what waits, closes its files and lets go of the card
+   (`sdguard_lend()`). Only then the PC gets its first answer.
+   In a plugin: one that knows about USB cleans up and shows the USB screen
+   itself, with its memory still taken, so `usb_storage.c` has its own 128 kB.
+   One that doesn't is ended after a second (`apps/plugin.c`), then Rockbox does.
+   If the PC wrote anything, step 5 needs memory too: in a plugin that holds all
+   of it Rockbox then can't save until a restart.
+4. The PC may write if Rockbox itself may: `/.rocknative/allow-writes` is there
+   and the card was good at the start. Otherwise the drive is write protected.
+   What the PC writes isn't looked at, it is the whole card.
+5. When the PC ejects it, or the cable goes: the card is mounted again. If the PC
+   wrote anything it is checked as at the start (`sdguard_take_back()`), and if
+   it isn't good Rockbox saves nothing any more and says why. A cable pulled
+   without ejecting often leaves the "not removed safely" flag.
+
+Whatever goes wrong ends in `usb_drv_failed()`: as if the cable was pulled, until
+it is plugged in again. All waits have a limit. The port's test modes, host mode
+and port power aren't there: a request for a test mode is refused.
+
+Written outside the USB block, and put back: PLL3 control 0xE3F88000 bit 5 and the
+four clock gates above. CCGR2.CG12 runs from PLL3.
+- Started from Linux PLL3 is off. It is on for the first 0.1 s, as in Samsung's
+  kernel, which also does that around each access to the card. Nothing can be
+  running from a PLL that is off, so its going off again takes nothing away. The
+  card can't be hit: `esdhc_clock_init()` chose PLL2 because PLL3 was off.
+- Started without Linux it is on, for the card and the screen's SPI. Then it is
+  not written at all.
+
+Not put back: CSCMR1 bit 26, the source of the PHY's clock. MBoot leaves it at 1,
+PLL3. Samsung's kernel clears it once at its start (0xC000BAA4, by 0xC00254D8), for
+the 24 MHz crystal, after closing the gates (0xC000B8D8, 0xC000B8F4).
+`phy_to_crystal()` does the same when the first PC is plugged in: with interrupts
+off CCGR0.CG6, CCGR2.CG11 and CG12 to 0, the bit to 0, the gates back as they were.
+Every step is read back, and if one is wrong USB stays off. Started from Linux the
+bit is 0 already and nothing of this is written. In the kernel only
+`usb_phy_clk` (0xC022B7F4) uses the bit.
+
+`-DYPR0N_USB_READONLY` besides `-DYPR0N_USB`: the PC gets a write protected drive
+whatever is on the card, and `sd-guard.c` refuses its writes too, while Rockbox
+itself still saves. For the first time on a player.
+
+`/.rocknative/usb-clocks.txt`: CSCMR1, CDCDR, PLL3 and CCGR0-2 as they were when
+Rockbox started, once for each different set. The start menu ran before that and
+may have changed CSCMR1 bits 2 and 18 (`cold_clocks()`).
+
+The first thing to run on a player is a test program (`--type=b`) made with
+`make EXTRA_DEFINES="-DBOOTLOADER -ffunction-sections -fdata-sections -DYPR0N_USB_PROBE"`
+(the first three are in its Makefile already, and this replaces them): clocks on, registers +0x000, +0x124 and +0x600 to +0x60C into the
+log, clocks off. It writes nothing to the USB block, but CSCMR1 bit 26 is cleared
+if it was 1. PLL3 is part of it: without it
+CCGR2.CG12 would have no clock, and an access could hang.
+
+Lists for the core are in uncached RAM and it gets physical addresses; the data
+buffer is used through the uncached map only.
+
 ## Compared with Rockbox under Linux
 The codecs, menus, keys and settings are the same (`settings_list.c` of both
 builds compared), except for the following.
@@ -411,8 +712,41 @@ builds compared), except for the following.
 | Wake-up alarm | none | needs registers of the power chip that aren't on the list |
 | Database | the same if writing is allowed, else it can be used but not built | see "Writing to the card". `utils/ypr0tools/hosted2native.py` takes the one of the hosted build over |
 | Music in the internal memory | not there | rule 1 |
-| USB | none | needs PLL3 and the PHY |
+| USB | none, unless built with `-DYPR0N_USB` | see "USB" |
 | Card | seen as `/`, hosted as `/mnt/mmc` | playlists of the hosted build are understood, the settings go through the same tool |
-| CPU | always 532 MHz, but it stops when idle | rule 3. Under Linux 200 or 532 MHz, and it never stops (`mxc_jtag_enabled`) |
+| CPU | always 532 MHz, and it only stops when idle with `-DYPR0N_IDLE_WFI_SAFE` (L1 caches off meanwhile, as Linux on the i.MX31 and 35; without that it hung) | rule 3. Under Linux 200 or 532 MHz, and it never stops (`mxc_jtag_enabled`) |
 | Directory cache, database in RAM | there | hosted Linux has its own cache |
 
+## Game Boy emulators
+gpSP and Rockboy draw straight into the picture that the IPU sends:
+`rb->lcd_get_scanout()` gives its address (`FRAME`, 24 bit, not cached). It
+returns NULL when the screen is off or gets its pixels over SPI; then they draw
+in Rockbox's framebuffer and call `lcd_update()`, as Rockboy also does for a
+rotated picture or with its statistics on. The framebuffer doesn't have the
+game's picture in it, only what is around it. No register of the IPU is touched,
+so nothing has to be put back at the end.
+
+New code from gpSP's translator is only cleaned from L1 (`gpsp_cache_sync()`):
+L2 is behind both L1 caches, so it can stay; Samsung's kernel does the same in
+`v6_coherent_kern_range`. The IPU could fetch RGB565 itself,
+but that would only save about 3 % of the time of a frame.
+
+## The offline map (`aarhusmap.rock`)
+Its source is in its own repository, not here; `env/build-native.sh` there builds
+it against this tree. The plugin goes in `/.rocknative/rocks/apps`, the map files
+in `/aarhusmap` on the card, the same folder that the Linux version uses. Its
+last position is kept in `/.rocknative/aarhusmap.cfg` if writing is allowed.
+Its screens run in a thread with 64 kB of stack, because the search needs about
+12 kB and the main thread has 8.
+
+Finding the place by FM stations doesn't work yet: the plugin API has no tuner
+functions, and a plugin may not use the bus itself (see "Radio"). It would need:
+- open: fails if the radio is on or paused, or there is no chip. It powers the
+  chip up muted (`RADIO_SLEEP` 0, `RADIO_MUTE` 1, `RADIO_REGION`), leaves the
+  audio source alone so that music goes on, and keeps the radio screen out.
+- measure one frequency: tune, wait for the end of tuning (about 60 ms, with a
+  time limit) and give the RSSI. `RADIO_RSSI` as it is now can't be used: with
+  the backlight off `si4700_get()` returns the maximum without measuring.
+- close: chip off again. Also done by Rockbox itself at sleep, power off, USB
+  and when the plugin ends or the owner turns on the radio.
+All of them wait 60 to 210 ms, so the map calls them from a thread.

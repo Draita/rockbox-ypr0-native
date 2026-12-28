@@ -25,12 +25,22 @@
 /*#define LOGF_ENABLE*/
 #include "logf.h"
 #include "storage.h"
+#if defined(YPR0N_USB) && !defined(BOOTLOADER)
+#include "sdmmc_host.h"
+#include "ramlog.h"
+#include <stdio.h>
+#endif
 #include "disk.h"
 #include "fs_defines.h"
 /* Needed to get at the audio buffer */
 #include "audio.h"
 #include "usb_storage.h"
-#if CONFIG_RTC
+/* iTunes and libgpod set the clock with a SCSI command. Not where only storage
+ * is wanted. */
+#if CONFIG_RTC && !defined(USB_STORAGE_ONLY)
+#define USB_STORAGE_SETS_CLOCK
+#endif
+#ifdef USB_STORAGE_SETS_CLOCK
 #include "timefuncs.h"
 #endif
 #include "core_alloc.h"
@@ -149,6 +159,7 @@
 #define ASC_INVALID_COMMAND         0x20
 #define ASC_LOGICAL_UNIT_NOT_SUPPORTED 0x25
 #define ASC_WRITE_PROTECTED         0x27
+#define ASC_MEDIUM_CHANGED          0x28
 
 /* A drive whose driver can only read it is reported write protected */
 #ifdef HAVE_STORAGE_READONLY
@@ -156,6 +167,119 @@
 #else
 #define LUN_READONLY(lun)   false
 #endif
+
+#ifdef USB_STORAGE_FLASH_LUN
+/* One more drive, that only the host sees and can only be read. It comes after
+ * the others, and isn't there if it could not be opened. */
+#include "flash-ypr0n.h"
+#define NUM_LUNS            (NUM_DRIVES + 1)
+#define FLASH_LUN           NUM_DRIVES
+#define lun_count()         (NUM_DRIVES + (flash_ypr0n_sectors() != 0))
+#undef  LUN_READONLY
+#define LUN_READONLY(lun)   ((lun) == FLASH_LUN || storage_readonly(lun))
+#define lun_removable(lun)  ((lun) == FLASH_LUN || storage_removable(lun))
+#define lun_in_slot(lun)    ((lun) == FLASH_LUN || storage_present(lun))
+#define lun_disk_present(lun) \
+    ((lun) == FLASH_LUN || check_disk_present(IF_MD(lun)))
+#define lun_get_info(lun, info) \
+    ((lun) == FLASH_LUN ? flash_ypr0n_get_info(info) \
+                        : storage_get_info(lun, info))
+#define lun_read_sectors(lun, start, count, buf) \
+    ((lun) == FLASH_LUN ? flash_ypr0n_read(start, count, buf) \
+                        : storage_read_sectors(IF_MD(lun,) start, count, buf))
+#define lun_write_sectors(lun, start, count, buf) \
+    ((lun) == FLASH_LUN ? flash_ypr0n_write(start, count, buf) \
+                        : storage_write_sectors(IF_MD(lun,) start, count, buf))
+#else
+#define NUM_LUNS            NUM_DRIVES
+#define lun_count()         storage_num_drives()
+#define lun_removable(lun)  storage_removable(lun)
+#define lun_in_slot(lun)    storage_present(lun)
+#define lun_disk_present(lun) check_disk_present(IF_MD(lun))
+#define lun_get_info(lun, info) storage_get_info(lun, info)
+#define lun_read_sectors(lun, start, count, buf) \
+    storage_read_sectors(IF_MD(lun,) start, count, buf)
+#define lun_write_sectors(lun, start, count, buf) \
+    storage_write_sectors(IF_MD(lun,) start, count, buf)
+#endif
+
+#if defined(YPR0N_USB) && !defined(BOOTLOADER)
+#define USB_STATS
+/* What a USB session did, in one line at its end (ramlog_printf(); it reaches
+ * last-log.txt the way the rest of the log does, nothing is written to the
+ * card for it). Only counters, in the USB thread: the time of every call to
+ * the card, and the time between two calls of this driver, which is the
+ * time the PC takes. The time of a session is the sum of the parts. */
+struct usb_acc { uint32_t ms, us; };
+
+static struct usb_stats
+{
+    bool started;
+    unsigned long t_start, t_exit;
+    int exit_kind;                  /* what was asked at the last exit */
+    struct usb_acc handler;         /* inside usb_storage_transfer_complete */
+    struct usb_acc wait_wdata;      /* nothing to do, a write waits for data */
+    struct usb_acc wait_rdata;      /* a read waits for the PC to take it */
+    struct usb_acc wait_other;      /* between commands, and the rest */
+    struct usb_acc wr_call, rd_call;/* inside the calls to the card */
+    uint32_t wr_n, wr_kb, wr_unal, wr_small;
+    uint32_t rd_n, rd_kb, rd_unal, rd_small;
+} us_stat;
+
+static void us_add(struct usb_acc *a, unsigned long us)
+{
+    a->us += us;
+    a->ms += a->us / 1000;
+    a->us %= 1000;
+}
+
+/* Count the sectors of one call to the card: kB, not on a 64 kB, under 16 kB */
+static void us_count(uint32_t *n, uint32_t *kb, uint32_t *unal,
+                     uint32_t *small, sector_t start, int count)
+{
+    (*n)++;
+    *kb += (unsigned int)count / 2;
+    if (start % 128)
+        (*unal)++;
+    if (count < 32)
+        (*small)++;
+}
+
+static int us_read(int lun, sector_t start, int count, void *buf)
+{
+    unsigned long t = usec_timer();
+    int rc;
+
+    (void)lun;
+    rc = lun_read_sectors(lun, start, count, buf);
+
+    us_add(&us_stat.rd_call, usec_timer() - t);
+    us_count(&us_stat.rd_n, &us_stat.rd_kb, &us_stat.rd_unal,
+             &us_stat.rd_small, start, count);
+    return rc;
+}
+
+static int us_write(int lun, sector_t start, int count, const void *buf)
+{
+    unsigned long t = usec_timer();
+    int rc;
+
+    (void)lun;
+    rc = lun_write_sectors(lun, start, count, buf);
+
+    us_add(&us_stat.wr_call, usec_timer() - t);
+    us_count(&us_stat.wr_n, &us_stat.wr_kb, &us_stat.wr_unal,
+             &us_stat.wr_small, start, count);
+    return rc;
+}
+
+#undef lun_read_sectors
+#undef lun_write_sectors
+#define lun_read_sectors(lun, start, count, buf) \
+    us_read(lun, start, count, buf)
+#define lun_write_sectors(lun, start, count, buf) \
+    us_write(lun, start, count, buf)
+#endif /* USB_STATS */
 
 #define ASCQ_BECOMING_READY         0x01
 
@@ -207,7 +331,7 @@ struct inquiry_data {
 struct report_lun_data {
     unsigned int lun_list_length;
     unsigned int reserved1;
-    unsigned char luns[NUM_DRIVES][8];
+    unsigned char luns[NUM_LUNS][8];
 } __attribute__ ((packed));
 
 struct sense_data {
@@ -282,6 +406,7 @@ struct capacity_16 {
     unsigned char block_size[4];
     unsigned char flags[2];
     unsigned char lowest_aligned_lba[2];
+    unsigned char reserved[16];     /* the host asks for all 32 bytes */
 } __attribute__ ((packed));
 
 struct format_capacity {
@@ -337,13 +462,17 @@ static void account_data_transfer(int dir, int status, int length);
 static void send_command_result(void *data,int size);
 static void send_block_data(void *data,int size);
 static void receive_block_data(void *data,int size);
-#if CONFIG_RTC
+#ifdef USB_STORAGE_SETS_CLOCK
 static void receive_time(void);
 #endif
-static void fill_inquiry(IF_MD_NONVOID(int lun));
+static void fill_inquiry(int lun);
 static void send_and_read_next(void);
-static bool ejected[NUM_DRIVES];
-static bool locked[NUM_DRIVES];
+static bool ejected[NUM_LUNS];
+#ifdef USB_STORAGE_ONLY
+/* A card came in: the host has to forget what it knew of the last one */
+static bool changed[NUM_LUNS];
+#endif
+static bool locked[NUM_LUNS];
 
 static bool set_transfer_range(uint64_t usb_lba, uint32_t usb_count,
                                unsigned int multiplier, sector_t hw_sector_cnt)
@@ -386,7 +515,7 @@ static enum {
     SENDING_BLOCKS,
     SENDING_RESULT,
     RECEIVING_BLOCKS,
-#if CONFIG_RTC
+#ifdef USB_STORAGE_SETS_CLOCK
     RECEIVING_TIME,
 #endif
     WAITING_FOR_CSW_COMPLETION_OR_COMMAND,
@@ -398,7 +527,7 @@ static enum {
  * must not be set up on top of it. */
 static bool out_data = false;
 
-#if CONFIG_RTC
+#ifdef USB_STORAGE_SETS_CLOCK
 static void yearday_to_daymonth(int yd, int y, int *d, int *m)
 {
     static char t[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
@@ -413,7 +542,7 @@ static void yearday_to_daymonth(int yd, int y, int *d, int *m)
     *d = yd+1;
     *m = i;
 }
-#endif /* CONFIG_RTC */
+#endif /* USB_STORAGE_SETS_CLOCK */
 
 static bool check_disk_present(IF_MD_NONVOID(int volume))
 {
@@ -428,8 +557,17 @@ static bool check_disk_present(IF_MD_NONVOID(int volume))
 static void usb_storage_notify_hotswap(int volume,bool inserted)
 {
     logf("notify %d",inserted);
-    if(inserted && check_disk_present(IF_MD(volume))) {
+    bool present = inserted && check_disk_present(IF_MD(volume));
+    /* nobody tells again that it is there */
+    for(int i = 0; inserted && !present && i < 3; i++) {
+        sleep(HZ/10);
+        present = check_disk_present(IF_MD(volume));
+    }
+    if(present) {
         ejected[volume] = false;
+#ifdef USB_STORAGE_ONLY
+        changed[volume] = true;
+#endif
     }
     else {
         ejected[volume] = true;
@@ -493,6 +631,13 @@ static void start_receiving_commands(void)
 {
     /* prime rx endpoint. We only need room for commands */
     state = WAITING_FOR_COMMAND;
+#ifdef USB_STATS
+    memset(&us_stat, 0, sizeof(us_stat));
+    memset(&sdmmc_busy_stat, 0, sizeof(sdmmc_busy_stat));
+    us_stat.t_start = us_stat.t_exit = usec_timer();
+    us_stat.exit_kind = 2;
+    us_stat.started = true;
+#endif
 
 #ifdef USB_STATIC_ALLOC
     static unsigned char _cbw_buffer[MAX_CBW_SIZE]
@@ -512,13 +657,23 @@ static void start_receiving_commands(void)
     if (usb_handle > 0)
         return; /* already receiving */
 
+#ifdef USB_STORAGE_OWN_BUFFER
+    /* Not from buflib: the USB screen also runs from inside a plugin, which
+     * may hold all of that until it ends */
+    static unsigned char own_buffer[ALLOCATE_BUFFER_SIZE + MAX_CBW_SIZE + 31];
+    usb_handle = 1;
+    buffer = own_buffer;
+#else
     // Add 31 to handle worst-case misalignment
     usb_handle = core_alloc_ex(ALLOCATE_BUFFER_SIZE + MAX_CBW_SIZE + 31,
                                &buflib_ops_locked);
-    if (usb_handle < 0)
-        panicf("%s(): OOM", __func__);
+    if (usb_handle < 0) {
+        usb_panicf("%s(): OOM", __func__);
+        return;
+    }
 
     buffer = core_get_data(usb_handle);
+#endif
 #if defined(UNCACHED_ADDR) && CONFIG_CPU != AS3525
     cbw_buffer = (void *)UNCACHED_ADDR((unsigned int)(buffer+31) & 0xffffffe0);
 #else
@@ -552,28 +707,108 @@ static int usb_storage_init_connection(void)
         start_receiving_commands();
 
     int i;
-    for(i=0;i<storage_num_drives();i++) {
+    for(i=0;i<lun_count();i++) {
         locked[i] = false;
-        ejected[i] = !check_disk_present(IF_MD(i));
+        ejected[i] = !lun_disk_present(i);
+#ifdef USB_STORAGE_ONLY
+        changed[i] = false;
+#endif
         queue_broadcast(SYS_USB_LUN_LOCKED, (i<<16)+0);
     }
     return 0;
 }
 
+#ifdef USB_STATS
+/* One call of the driver is over, or the session is: what was waited for */
+static void us_wait(unsigned long t)
+{
+    struct usb_acc *w = us_stat.exit_kind == 0 ? &us_stat.wait_wdata :
+                        us_stat.exit_kind == 1 ? &us_stat.wait_rdata :
+                                                 &us_stat.wait_other;
+    us_add(w, t - us_stat.t_exit);
+}
+
+static char speed_text[430];
+
+/* What usb_ypr0n_save_speed() writes: the lines of the last session that
+ * moved 1 MB or more, once; 0 if there are none. */
+int usb_storage_speed_take(char *buf, int size)
+{
+    int len = strlen(speed_text);
+
+    if (len == 0 || len >= size)
+        return 0;
+    memcpy(buf, speed_text, len + 1);
+    speed_text[0] = 0;
+    return len;
+}
+
+static void us_report(void)
+{
+    const struct usb_stats *u = &us_stat;
+    const struct sdmmc_busy_stat *b = &sdmmc_busy_stat;
+    unsigned long now = usec_timer();
+    uint32_t ms, call_us, data_us;
+    char l1[220], l2[200];
+
+    if (!u->started)
+        return;
+    us_wait(now);
+    call_us = u->wr_call.ms * 1000 + u->wr_call.us;
+    data_us = call_us > b->total_us ? call_us - b->total_us : 0;
+    ms = (now - u->t_start) / 1000;
+    snprintf(l1, sizeof(l1), "usb %lu ms: wr %lu cmds %lu kB, card busy %lu ms max %lu "
+                  "(<1 %lu, 1-10 %lu, 10-30 %lu, >30 %lu), card data %lu ms, "
+                  "pc data %lu ms, not on 64 kB %lu, under 16 kB %lu",
+                  (unsigned long)ms, (unsigned long)u->wr_n,
+                  (unsigned long)u->wr_kb,
+                  (unsigned long)(b->total_us / 1000),
+                  (unsigned long)(b->longest_us / 1000),
+                  (unsigned long)b->under_1ms, (unsigned long)b->under_10ms,
+                  (unsigned long)b->under_30ms, (unsigned long)b->over_30ms,
+                  (unsigned long)(data_us / 1000),
+                  (unsigned long)u->wait_wdata.ms,
+                  (unsigned long)u->wr_unal, (unsigned long)u->wr_small);
+    ramlog_puts(l1);
+    snprintf(l2, sizeof(l2), "usb: rd %lu cmds %lu kB, card %lu ms, pc takes %lu ms, "
+                  "not on 64 kB %lu, under 16 kB %lu; other waits %lu ms, "
+                  "in the driver %lu ms",
+                  (unsigned long)u->rd_n, (unsigned long)u->rd_kb,
+                  (unsigned long)u->rd_call.ms, (unsigned long)u->wait_rdata.ms,
+                  (unsigned long)u->rd_unal, (unsigned long)u->rd_small,
+                  (unsigned long)u->wait_other.ms, (unsigned long)u->handler.ms);
+    ramlog_puts(l2);
+    /* a session that moved something: for usb-speed.txt, once the card is
+     * back and good (usb_ypr0n_save_speed()) */
+    if (u->wr_kb + u->rd_kb >= 1024)
+        snprintf(speed_text, sizeof(speed_text), "%s\n%s\n", l1, l2);
+    us_stat.started = false;
+}
+#endif /* USB_STATS */
+
 void usb_storage_disconnect(void)
 {
+#ifdef USB_STATS
+    us_report();
+#endif
     out_data = false;
-#ifndef USB_STATIC_ALLOC
+#ifdef USB_STORAGE_OWN_BUFFER
+    usb_handle = 0;
+#elif !defined(USB_STATIC_ALLOC)
     usb_handle = core_free(usb_handle);
 #endif
 }
 
 /* called by usb_core_transfer_complete() */
+#ifdef USB_STATS
+static void transfer_complete(int ep,int dir,int status,int length)
+#else
 static void usb_storage_transfer_complete(int ep,int dir,int status,int length)
+#endif
 {
     (void)ep;
     struct command_block_wrapper* cbw = (void*)cbw_buffer;
-#if CONFIG_RTC
+#ifdef USB_STORAGE_SETS_CLOCK
     struct tm tm;
 #endif
 
@@ -583,6 +818,14 @@ static void usb_storage_transfer_complete(int ep,int dir,int status,int length)
     account_data_transfer(dir, status, length);
     if(dir == USB_DIR_OUT)
         out_data = false;
+#ifdef USB_STORAGE_ONLY
+    /* A CBW has exactly 31 bytes (BOT 6.2.1). handle_scsi_ready() refuses it
+     * without the signature. */
+    if(dir == USB_DIR_OUT && length != sizeof(struct command_block_wrapper) &&
+       (state == WAITING_FOR_COMMAND ||
+        state == WAITING_FOR_CSW_COMPLETION_OR_COMMAND))
+        cbw->signature = 0;
+#endif
 
     switch(state) {
         case WAITING_FOR_STORAGE:
@@ -624,16 +867,20 @@ static void usb_storage_transfer_complete(int ep,int dir,int status,int length)
                         cur_cmd.data[cur_cmd.data_select],
                         MIN(WRITE_BUFFER_SIZE/cur_cmd.block_size, cur_cmd.count)*cur_cmd.block_size);
 #else
-                int result = USBSTOR_WRITE_SECTORS_FILTER();
+                /* After an error nothing more is written. The rest is still
+                 * taken: it can be on its way already, and to end the command
+                 * here would leave data where the next CBW is expected. */
+                if (cur_cmd.last_result == 0)
+                    cur_cmd.last_result = USBSTOR_WRITE_SECTORS_FILTER();
 
-                if (result == 0) {
-                    result = storage_write_sectors(IF_MD(cur_cmd.lun,)
+                if (cur_cmd.last_result == 0) {
+                    cur_cmd.last_result = lun_write_sectors(cur_cmd.lun,
                         cur_cmd.sector,
                         MIN(WRITE_BUFFER_SIZE/cur_cmd.block_size, cur_cmd.count),
                         cur_cmd.data[cur_cmd.data_select]);
                 }
 
-                if(result != 0) {
+                if(next_count==0 && cur_cmd.last_result != 0) {
                     send_csw(UMS_STATUS_FAIL);
                     cur_sense_data.sense_key=SENSE_MEDIUM_ERROR;
                     cur_sense_data.asc=ASC_WRITE_ERROR;
@@ -739,7 +986,7 @@ static void usb_storage_transfer_complete(int ep,int dir,int status,int length)
                 cur_sense_data.ascq=0;
             }
             break;
-#if CONFIG_RTC
+#ifdef USB_STORAGE_SETS_CLOCK
         case RECEIVING_TIME:
             tm.tm_year=(tb.transfer_buffer[0]<<8)+tb.transfer_buffer[1] - 1900;
             tm.tm_yday=(tb.transfer_buffer[2]<<8)+tb.transfer_buffer[3];
@@ -751,7 +998,7 @@ static void usb_storage_transfer_complete(int ep,int dir,int status,int length)
             set_time(&tm);
             send_csw(UMS_STATUS_GOOD);
             break;
-#endif /* CONFIG_RTC */
+#endif /* USB_STORAGE_SETS_CLOCK */
     }
 }
 
@@ -795,7 +1042,7 @@ static bool usb_storage_control_request(struct usb_ctrlrequest* req, uint8_t* re
     switch (req->bRequest) {
         case USB_BULK_GET_MAX_LUN: {
             /* comes before the handover, without the transfer buffer */
-            reqdata[0] = storage_num_drives() - 1;
+            reqdata[0] = lun_count() - 1;
 #if defined(HAVE_MULTIDRIVE)
             if(skip_first) reqdata[0]--;
 #endif
@@ -820,7 +1067,10 @@ static bool usb_storage_control_request(struct usb_ctrlrequest* req, uint8_t* re
             usb_drv_reset_endpoint(EP_IN, true);
             usb_drv_reset_endpoint(EP_OUT, false);
             out_data = false;
-            usb_drv_recv_nonblocking(EP_OUT, cbw_buffer, MAX_CBW_SIZE);
+            /* Before the handover there is no buffer yet, and
+             * start_receiving_commands() does this */
+            if(receiving_commands())
+                usb_drv_recv_nonblocking(EP_OUT, cbw_buffer, MAX_CBW_SIZE);
 #else
             /* Without a way to cancel one endpoint's transfer, a CBW receive
              * can only be armed where none is pending. A driver should
@@ -864,7 +1114,7 @@ static void send_and_read_next(void)
                 ramdisk_buffer + cur_cmd.sector*cur_cmd.block_size,
                 MIN(READ_BUFFER_SIZE/cur_cmd.block_size, cur_cmd.count)*cur_cmd.block_size);
 #else
-        result = storage_read_sectors(IF_MD(cur_cmd.lun,)
+        result = lun_read_sectors(cur_cmd.lun,
                 cur_cmd.sector,
                 MIN(READ_BUFFER_SIZE/cur_cmd.block_size, cur_cmd.count),
                 cur_cmd.data[cur_cmd.data_select]);
@@ -922,7 +1172,7 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
 
     /* The LUN comes from the host and indexes ejected[] and locked[], so
      * refuse one past the last drive before it is used anywhere. */
-    if(lun >= storage_num_drives()) {
+    if(lun >= lun_count()) {
         cur_cmd.data_residue = letoh32(cbw->data_transfer_length);
         cur_cmd.data_length = cur_cmd.data_residue;
         cur_cmd.data_in = (cbw->flags & USB_DIR_IN) != 0;
@@ -932,7 +1182,7 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
         return;
     }
 
-    storage_get_info(lun,&info);
+    lun_get_info(lun,&info);
 #ifdef USB_USE_RAMDISK
     hw_sector_size = SECTOR_SIZE;
     hw_sector_count = RAMDISK_SIZE;
@@ -941,11 +1191,22 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
     hw_sector_count=info.num_sectors;
 #endif
 
-    if(storage_removable(lun) && !storage_present(lun))
+    if(lun_removable(lun) && !lun_in_slot(lun))
         ejected[lun] = true;
 
     if(ejected[lun])
         lun_present = false;
+#ifdef USB_STORAGE_ONLY
+    else if(hw_sector_count == 0) {
+        /* The driver lost the card, by an error or because it is being pulled:
+         * only the next access starts it again */
+        if(lun_disk_present(lun)) {
+            lun_get_info(lun,&info);
+            hw_sector_count = info.num_sectors;
+        }
+        lun_present = hw_sector_count != 0;
+    }
+#endif
 
     unsigned int block_size_mult = 1; /* Number of LOGICAL storage device blocks in each USB block */
 #ifdef MAX_VIRT_SECTOR_SIZE
@@ -961,6 +1222,20 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
     cur_cmd.tag = cbw->tag;
     cur_cmd.lun = lun;
     cur_cmd.cur_cmd = cbw->command_block[0];
+
+#ifdef USB_STORAGE_ONLY
+    if(changed[lun] && lun_present &&
+       cbw->command_block[0] != SCSI_INQUIRY &&
+       cbw->command_block[0] != SCSI_REPORT_LUNS &&
+       cbw->command_block[0] != SCSI_REQUEST_SENSE) {
+        changed[lun] = false;
+        send_csw(UMS_STATUS_FAIL);
+        cur_sense_data.sense_key=SENSE_UNIT_ATTENTION;
+        cur_sense_data.asc=ASC_MEDIUM_CHANGED;
+        cur_sense_data.ascq=0;
+        return;
+    }
+#endif
 
     switch (cbw->command_block[0]) {
         case SCSI_TEST_UNIT_READY:
@@ -980,19 +1255,23 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
             logf("scsi report luns %d",lun);
             unsigned int allocation_length=0;
             int i;
-            unsigned int response_length = 8+8*storage_num_drives();
+            unsigned int response_length = 8+8*lun_count();
             allocation_length|=(cbw->command_block[6]<<24);
             allocation_length|=(cbw->command_block[7]<<16);
             allocation_length|=(cbw->command_block[8]<<8);
             allocation_length|=(cbw->command_block[9]);
             memset(tb.lun_data,0,sizeof(struct report_lun_data));
-            tb.lun_data->lun_list_length=htobe32(8*storage_num_drives());
-            for(i=0;i<storage_num_drives();i++)
+            tb.lun_data->lun_list_length=htobe32(8*lun_count());
+            for(i=0;i<lun_count();i++)
             {
-                if(storage_removable(i))
+#ifdef USB_STORAGE_FLASH_LUN
+                tb.lun_data->luns[i][1]=i;  /* this byte is the number (SAM) */
+#else
+                if(lun_removable(i))
                     tb.lun_data->luns[i][1]=1;
                 else
                     tb.lun_data->luns[i][1]=0;
+#endif
             }
             length = MIN(length, allocation_length);
             send_command_result(tb.lun_data,
@@ -1002,7 +1281,7 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
 
         case SCSI_INQUIRY:
             logf("scsi inquiry %d",lun);
-            fill_inquiry(IF_MD(lun));
+            fill_inquiry(lun);
             length = MIN(length, cbw->command_block[4]);
             send_command_result(tb.inquiry,
                                 MIN(sizeof(struct inquiry_data), length));
@@ -1153,7 +1432,8 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
             break;
         }
 
-#ifdef USB_STORAGE_WRITE_CACHE
+        /* Without a cache there is nothing to do, but Windows asks anyway */
+#if defined(USB_STORAGE_WRITE_CACHE) || defined(USB_STORAGE_ONLY)
         case SCSI_SYNCHRONIZE_CACHE_10:
         case SCSI_SYNCHRONIZE_CACHE_16: {
             /* the driver's cache */
@@ -1195,6 +1475,10 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
                     {
                         logf("scsi eject");
                         ejected[lun]=true;
+#ifdef USB_FAIL_SOFT
+                        if(lun < NUM_DRIVES) /* the others may stay */
+                            usb_ejected_by_host();
+#endif
                     }
                 }
             }
@@ -1275,6 +1559,7 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
             logf("scsi read_capacity16 %d",lun);
 
             if(lun_present) {
+                memset(tb.capacity_data_16, 0, sizeof(struct capacity_16));
                 /* "block count" actually means "number of last block" */
 #ifdef STORAGE_64BIT_SECTOR
                     tb.capacity_data_16->block_count[2] =
@@ -1293,15 +1578,6 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
                         ((bcount-1) & 0x0000ff00)>>8;
                     tb.capacity_data_16->block_count[7] =
                         ((bcount-1) & 0x000000ff);
-
-                    tb.ms_data_10->block_descriptor.block_size[0] =
-                        (bsize & 0xff000000)>>24;
-                    tb.ms_data_10->block_descriptor.block_size[1] =
-                        (bsize & 0x00ff0000)>>16;
-                    tb.ms_data_10->block_descriptor.block_size[2] =
-                        (bsize & 0x0000ff00)>>8;
-                    tb.ms_data_10->block_descriptor.block_size[3] =
-                        (bsize & 0x000000ff);
 
                 tb.capacity_data_16->block_size[0] = (bsize & 0xff000000)>>24;
                 tb.capacity_data_16->block_size[1] = (bsize & 0x00ff0000)>>16;
@@ -1362,7 +1638,7 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
                         ramdisk_buffer + cur_cmd.sector*cur_cmd.block_size,
                         MIN(READ_BUFFER_SIZE/cur_cmd.block_size,cur_cmd.count)*cur_cmd.block_size);
 #else
-                cur_cmd.last_result = storage_read_sectors(IF_MD(cur_cmd.lun,)
+                cur_cmd.last_result = lun_read_sectors(cur_cmd.lun,
                         cur_cmd.sector,
                         MIN(READ_BUFFER_SIZE/cur_cmd.block_size, cur_cmd.count),
                         cur_cmd.data[cur_cmd.data_select]);
@@ -1408,7 +1684,7 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
                         ramdisk_buffer + cur_cmd.sector*cur_cmd.block_size,
                         MIN(READ_BUFFER_SIZE/cur_cmd.block_size,cur_cmd.count)*cur_cmd.block_size);
 #else
-                cur_cmd.last_result = storage_read_sectors(IF_MD(cur_cmd.lun,)
+                cur_cmd.last_result = lun_read_sectors(cur_cmd.lun,
                         cur_cmd.sector,
                         MIN(READ_BUFFER_SIZE/cur_cmd.block_size, cur_cmd.count),
                         cur_cmd.data[cur_cmd.data_select]);
@@ -1436,6 +1712,7 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
             cur_cmd.data[0] = tb.transfer_buffer;
             cur_cmd.data[1] = &tb.transfer_buffer[WRITE_BUFFER_SIZE];
             cur_cmd.data_select=0;
+            cur_cmd.last_result = 0;
             cur_cmd.block_size = hw_sector_size;
 
             /* expect data */
@@ -1479,6 +1756,7 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
             cur_cmd.data[0] = tb.transfer_buffer;
             cur_cmd.data[1] = &tb.transfer_buffer[WRITE_BUFFER_SIZE];
             cur_cmd.data_select=0;
+            cur_cmd.last_result = 0;
             cur_cmd.block_size = hw_sector_size;
 
             /* expect data */
@@ -1504,7 +1782,7 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
             break;
 #endif
 
-#if CONFIG_RTC
+#ifdef USB_STORAGE_SETS_CLOCK
         case SCSI_WRITE_BUFFER:
             if(cbw->command_block[1]==1 /* mode = vendor specific */
             && cbw->command_block[2]==0 /* buffer id = 0 */
@@ -1526,7 +1804,7 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
             else
                 reject_command(cbw);
             break;
-#endif /* CONFIG_RTC */
+#endif /* USB_STORAGE_SETS_CLOCK */
 
 #if CONFIG_STORAGE_HAS(ATA)
     case SAT_ATA_PASSTHROUGH_12:
@@ -1609,7 +1887,7 @@ static void account_data_transfer(int dir, int status, int length)
 {
     bool data_in = state == SENDING_RESULT || state == SENDING_BLOCKS;
     bool data_out = state == RECEIVING_BLOCKS;
-#if CONFIG_RTC
+#ifdef USB_STORAGE_SETS_CLOCK
     data_out |= state == RECEIVING_TIME;
 #endif
     if(status == 0 && length > 0 &&
@@ -1665,14 +1943,14 @@ static void send_command_result(void *data,int size)
     state = SENDING_RESULT;
 }
 
-#if CONFIG_RTC
+#ifdef USB_STORAGE_SETS_CLOCK
 static void receive_time(void)
 {
     usb_drv_recv_nonblocking(EP_OUT, tb.transfer_buffer, 12);
     out_data = true;
     state = RECEIVING_TIME;
 }
-#endif /* CONFIG_RTC */
+#endif /* USB_STORAGE_SETS_CLOCK */
 
 static void receive_block_data(void *data,int size)
 {
@@ -1740,11 +2018,12 @@ static void copy_padded(char *dest, char *src, int len)
 }
 
 /* build SCSI INQUIRY */
-static void fill_inquiry(IF_MD_NONVOID(int lun))
+static void fill_inquiry(int lun)
 {
+    (void)lun;  /* not used with one drive */
     struct storage_info info;
     memset(tb.inquiry, 0, sizeof(struct inquiry_data));
-    storage_get_info(lun,&info);
+    lun_get_info(lun,&info);
     copy_padded(tb.inquiry->VendorId,info.vendor,sizeof(tb.inquiry->VendorId));
     copy_padded(tb.inquiry->ProductId,info.product,sizeof(tb.inquiry->ProductId));
     copy_padded(tb.inquiry->ProductRevisionLevel,info.revision,sizeof(tb.inquiry->ProductRevisionLevel));
@@ -1757,6 +2036,27 @@ static void fill_inquiry(IF_MD_NONVOID(int lun))
 
     tb.inquiry->DeviceTypeModifier = DEVICE_REMOVABLE;
 }
+
+#ifdef USB_STATS
+/* Where the time of a session goes: in here, or waiting for the next call */
+static void usb_storage_transfer_complete(int ep,int dir,int status,int length)
+{
+    unsigned long t = usec_timer();
+
+    if (us_stat.started)
+        us_wait(t);
+    transfer_complete(ep, dir, status, length);
+    if (us_stat.started)
+    {
+        unsigned long end = usec_timer();
+
+        us_add(&us_stat.handler, end - t);
+        us_stat.t_exit = end;
+        us_stat.exit_kind = state == RECEIVING_BLOCKS ? 0 :
+                            state == SENDING_BLOCKS ? 1 : 2;
+    }
+}
+#endif
 
 struct usb_class_driver usb_cdrv_storage = {
     .needs_exclusive_storage = true,

@@ -565,6 +565,7 @@ static void savesettings(void)
         options.dirty=0;
         snprintf(optionsave, sizeof(optionsave), "%s/%s", savedir, optionname);
         fd = open(optionsave, O_WRONLY|O_CREAT|O_TRUNC, 0666);
+        if (fd < 0) return;
         write(fd,&options, sizeof(options));
         close(fd);
     }
@@ -575,6 +576,7 @@ void doevents(void)
     event_t ev;
     int st;
 
+    sram_autosave();
     ev_poll();
     while (ev_getevent(&ev))
     {
@@ -624,7 +626,8 @@ static int gnuboy_main(const char *rom)
     rb->lcd_puts(0,4,"Emu run");
     rb->lcd_clear_display();
     rb->lcd_update();
-    if(options.autosave) sn_load();
+    /* the place where the game was left; if it cannot be read cleanly, start from the save */
+    resume_game();
     emu_run();
 
     /* never reached */
@@ -679,6 +682,15 @@ enum plugin_status plugin_start(const void* parameter)
 
     rb_atexit(rockboy_cleanup);
     gnuboy_main(parameter);
+
+    /* Quit from the menu of a game under /Games: the save first, then the Games
+     * list again. Not after a crash, USB, sleep or power off. */
+    if (cleanshut && !rb->strncmp((const char *)parameter, "/Games/", 7)
+        && rb->file_exists(PLUGIN_GAMES_DIR "/games.rock"))
+    {
+        save_before_menu();
+        return rb->plugin_open(PLUGIN_GAMES_DIR "/games.rock", NULL);
+    }
 
     if(shut&&!cleanshut)
     {

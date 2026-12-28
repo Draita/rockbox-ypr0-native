@@ -187,6 +187,9 @@ void usb_init(void) INIT_ATTR;
 void usb_enable(bool on);
 /* called after host has been detected */
 void usb_attach(void);
+#ifdef SAMSUNG_YPR0N
+bool usb_as_sound_card(void);
+#endif
 /* enable usb detection monitoring; before this function is called, all usb
  * detection changes are ignored */
 void usb_start_monitoring(void) INIT_ATTR;
@@ -301,6 +304,21 @@ void usb_set_skip_first_drive(bool skip);
  * is necessary to do proper USB detection, and it should call usb_drv_startup()
  * to do the one-time initialisation of the USB driver */
 void usb_init_device(void);
+#ifdef YPR0N_USB_HW
+/* Before the file system lets go of the card, and once it has it back (or
+ * not, if there was nothing to mount) */
+void usb_card_lend(void);
+void usb_card_back(bool mounted);
+/* Last thing before the power goes: the PC sees the cable pulled. Also from an
+ * interrupt. */
+void usb_ypr0n_disconnect(void);
+/* The clocks as found, and those in a file once writing is possible */
+void usb_ypr0n_look(void);
+void usb_ypr0n_save_clocks(void);
+/* After a session in which the PC moved 1 MB or more, once the card is back and
+ * the check is good: its two log lines to /.rocknative/usb-speed.txt */
+void usb_ypr0n_save_speed(void);
+#endif
 #endif
 
 #endif

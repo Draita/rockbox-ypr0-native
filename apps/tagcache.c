@@ -99,6 +99,9 @@
 #include "lang.h"
 #include "eeprom_settings.h"
 #include "guarded_writes.h"
+#ifdef SAMSUNG_YPR0N
+#include "start-ypr0n.h"
+#endif
 #endif
 #define USR_CANCEL false
 #else/*!defined(PLUGIN)*/
@@ -5048,6 +5051,13 @@ static bool check_dir(const char *dirname, int add_files)
         if (skip_hidden_folders(entry->d_name, curpath))
             continue;
         struct dirinfo info = dir_get_info(dir, entry);
+#ifdef HAVE_DRIVE_VOLUME_RANGES
+        /* The root lists the volume of the internal storage: it is not in
+         * the database for now (it is read only and opens after the start) */
+        if ((info.attribute & ATTR_VOLUME) &&
+            path_get_volume_id(entry->d_name) >= NUM_VOLUMES_PER_DRIVE)
+            continue;
+#endif
         size_t len = strlen(curpath);
         path_append(&curpath[len-1], PA_SEP_HARD, entry->d_name,
                     sizeof (curpath) - len);
@@ -5435,8 +5445,15 @@ static void tagcache_thread(void)
 #ifdef HAVE_GUARDED_WRITES
     /* An interrupted commit can't be finished, that would add everything to
      * files which have a part of it already */
+#ifdef YPR0N_BACKGROUND_CHECK
+    /* Looking comes first: only a database which needs mending has to wait
+     * for the check of the card, and the start waits for this thread */
+    bool broken = db_file_exists(TAGCACHE_FILE_MASTER) &&
+                  !check_all_headers() && tagcache_can_build();
+#else
     bool broken = tagcache_can_build() && db_file_exists(TAGCACHE_FILE_MASTER) &&
                   !check_all_headers();
+#endif
     bool rebuild = false;
     if ((broken || db_file_exists(TAGCACHE_FILE_TEMP)) &&
         count_tries() >= MAX_TRIES)
@@ -5454,7 +5471,11 @@ static void tagcache_thread(void)
 #endif
     /* If the previous cache build/update was interrupted, commit
      * the changes first in foreground. */
+#ifdef YPR0N_BACKGROUND_CHECK
+    if (db_file_exists(TAGCACHE_FILE_TEMP) && tagcache_can_build())
+#else
     if (tagcache_can_build() && db_file_exists(TAGCACHE_FILE_TEMP))
+#endif
     {
 #if !(defined(__APPLE__) && (CONFIG_PLATFORM & PLATFORM_SDL))
         static const char *lines[] = {ID2P(LANG_TAGCACHE_BUSY),
@@ -5655,6 +5676,12 @@ void tagcache_shutdown(void)
 
 void tagcache_remove_statefile(void)
 {
+#ifdef YPR0N_BACKGROUND_CHECK
+    /* At the start: nothing to remove is the usual case, and a change would
+     * wait for the check of the card */
+    if (!db_file_exists(TAGCACHE_STATEFILE))
+        return;
+#endif
     remove_db_file(TAGCACHE_STATEFILE);
 }
 
@@ -5830,7 +5857,12 @@ bool tagcache_splash_build(bool commit_only, bool run_once, bool voice)
 #ifdef HAVE_GUARDED_WRITES
         /* This can take much longer than the watchdog does */
         if (tagcache_gets_on())
+        {
             wdt_feed();
+#ifdef SAMSUNG_YPR0N
+            start_gets_on();
+#endif
+        }
         /* Any button pressed from now on: it goes on in the background */
         while (!run_once && !leave && !button_queue_empty())
         {

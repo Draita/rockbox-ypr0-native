@@ -43,10 +43,30 @@ void *calloc(size_t n, size_t size)
     return p;
 }
 
-/* New code can only run once it is out of the data cache */
-void gpsp_cache_sync(void)
+/* New code can only run once it is out of the L1 data cache. L2 is for code and
+ * data, so it can stay: rb->commit_discard_idcache() would empty all 128 kB of
+ * it for each new piece of code. */
+void gpsp_cache_sync(void *start, void *end)
 {
-    rb->commit_discard_idcache();
+    unsigned long first = (unsigned long)start & ~31ul, tmp;
+    unsigned long last = ((unsigned long)end - 1) & ~31ul;
+
+    asm volatile (
+        "mcrr   p15, 0, %2, %1, c12     \n" /* clean this range of L1 */
+        "mcr    p15, 0, %3, c7, c10, 4  \n" /* data synchronization barrier */
+        /* erratum 411920, see commit_discard_idcache() in mmu-armv6.S */
+        "mrs    %0, cpsr                \n"
+        "cpsid  if                      \n"
+        ".rept  4                       \n"
+        "mcr    p15, 0, %3, c7, c5, 0   \n" /* invalidate the code cache */
+        ".endr                          \n"
+        "msr    cpsr_c, %0              \n"
+        ".rept  11                      \n"
+        "nop                            \n"
+        ".endr                          \n"
+        "mcr    p15, 0, %3, c7, c10, 4  \n"
+        "mcr    p15, 0, %3, c7, c5, 4   \n" /* flush the prefetch buffer */
+        : "=&r"(tmp) : "r"(first), "r"(last), "r"(0) : "memory");
 }
 
 /* The clock has local time. Without localtime() the core converts by itself. */
@@ -60,9 +80,11 @@ time_t time(time_t *t)
 struct tm *localtime(const time_t *t) { (void)t; return NULL; }
 
 /* The core would go on at address 0 */
+extern int gpsp_crashed;        /* rockbox.c: the place and the save are not written */
 void gpsp_bad_jump(uint32_t pc)
 {
     rb->splashf(HZ * 3, "The game went wrong at %08lx", (unsigned long)pc);
+    gpsp_crashed = 1;
     exit(PLUGIN_ERROR);
 }
 

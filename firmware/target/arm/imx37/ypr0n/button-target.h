@@ -20,6 +20,8 @@
 #ifndef _BUTTON_TARGET_H_
 #define _BUTTON_TARGET_H_
 
+#include <stdbool.h>
+
 /* The same as under Linux */
 #define BUTTON_UP           0x00000001
 #define BUTTON_DOWN         0x00000002
@@ -35,8 +37,18 @@
                              BUTTON_USER|BUTTON_MENU|BUTTON_BACK|\
                              BUTTON_POWER|BUTTON_SELECT)
 
-/* About 3 seconds */
+/* About 2 seconds */
 #define POWEROFF_BUTTON     BUTTON_POWER
 #define POWEROFF_COUNT      10
+/* Power and Back together, for as long: the normal switch-off, never the sleep
+ * of Power alone, see sys_power_off_button() */
+#define POWEROFF_AND_BUTTON BUTTON_BACK
+
+/* A press of Power from now on, however short, is for the sleep that was asked
+ * for: it isn't to begin then */
+void button_watch_power(void);
+bool button_power_tapped(void);
+/* That press isn't meant for anybody else: wait until it is over, at most 5 s */
+void button_drop_press(void);
 
 #endif /* _BUTTON_TARGET_H_ */

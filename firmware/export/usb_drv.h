@@ -97,6 +97,17 @@ bool usb_drv_ep_allocate(struct usb_drv_ep_alloc_ctx* ctx, int ep, int type, int
 void usb_drv_ep_init(const struct usb_drv_ep_alloc_ctx* ctx, int ep);
 void usb_drv_ep_deinit(const struct usb_drv_ep_alloc_ctx* ctx, int ep);
 
+#ifdef USB_FAIL_SOFT
+/* Something that should not happen, `why` is a constant. The target ends USB as
+ * if the cable was pulled. From any context, also more than once. */
+void usb_drv_failed(const char *why);
+/* The PC is done with the drive: the target ends USB soon */
+void usb_ejected_by_host(void);
+#define usb_panicf(fmt, ...) usb_drv_failed(fmt)
+#else
+#define usb_panicf panicf
+#endif
+
 /* one-time initialisation of the USB driver */
 void usb_drv_startup(void);
 void usb_drv_int_enable(bool enable); /* Target implemented */
@@ -142,6 +153,16 @@ int usb_drv_get_frame_number(void);
  * so that it can maximize the controller's performance. */
 
 /* called when usb system requires more buffer */
+#ifdef USB_ISO_RECV_SLOTS
+/* A ring of buffers for an isochronous OUT endpoint: a packet that is read late
+ * doesn't cost the next one. The class driver's fast_transfer_complete gets
+ * each packet, in order; usb_drv_iso_buffer() is where it is, until it returns.
+ * Runs until usb_drv_reset_endpoint(), a bus reset or usb_drv_exit(). buf: whole
+ * cache lines, none dirty, USB_ISO_RECV_SLOTS times room bytes. */
+void usb_drv_iso_recv_start(int ep, void *buf, int room, int size);
+void *usb_drv_iso_buffer(void);
+#endif
+
 typedef void(*usb_drv_batch_get_more)(const void** ptr, size_t* len);
 
 /* prepare request queue */

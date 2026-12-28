@@ -31,10 +31,17 @@
 #include "power.h"
 #include "audio.h"
 #include "usb.h"
+#ifdef YPR0N_USB_AUDIO
+#include "usbstack/usb_audio.h"
+#endif
 #include "powermgmt.h"
 #include "guarded_writes.h"
+#ifdef HAVE_GUARDED_WRITES
+#include "crash-ypr0n.h"
+#endif
 #ifdef SAMSUNG_YPR0N
 #include "marker-ypr0n.h"
+#include "ramlog.h"
 #endif
 #include "backlight.h"
 #include "lcd.h"
@@ -1052,6 +1059,9 @@ void shutdown_hw(enum shutdown_type sd_type)
 
     if (battery_level_safe()) { /* do not save on critical battery */
         font_unload_all();
+#ifdef HAVE_GUARDED_WRITES
+        crash_switch_off();
+#endif
 
 /* Commit pending writes if needed. Even though we don't do write caching,
    things like flash translation layers may need this to commit scattered
@@ -1068,6 +1078,9 @@ void shutdown_hw(enum shutdown_type sd_type)
     sdguard_pause();
 #endif
 
+#ifdef YPR0N_USB_AUDIO
+    usb_audio_stop_ramp();      /* before the close, as audio_ypr0n_close() */
+#endif
     audiohw_close();
 
     /* If HD is still active we try to wait for spindown, otherwise the
@@ -1183,12 +1196,31 @@ void sys_power_button(bool first)
             suspend_begun = false;
             suspend_pending = true;
             shutdown_timeout = SUSPEND_REQUEST_TIMEOUT;
+#ifdef SAMSUNG_YPR0N
+            ramlog_printf("sleep: asked for, tick %ld", current_tick);
+#endif
         }
+#ifdef SAMSUNG_YPR0N
+        else if (first)
+            ramlog_printf("sleep: not asked for, one pending %d, timeout %d",
+                          suspend_pending, (int)shutdown_timeout);
+#endif
         /* again with every repeat until sys_suspend_begin(), as for a power
          * off. Some plugins throw away what is in the queue. */
         if (suspend_pending && !suspend_begun)
             button_queue_post(SYS_POWEROFF, 0);
     }
+}
+
+/* As sys_power_button() with the sleep setting off: the clean switch-off, the
+ * one of the System menu. It wins over a sleep that is pending (sys_poweroff()
+ * says so). Every repeat, as there. */
+void sys_power_off_button(void)
+{
+#ifdef SAMSUNG_YPR0N
+    marker_clear(); /* as in sys_shutdown_common() */
+#endif
+    sys_poweroff();
 }
 
 bool sys_suspend_pending(void)

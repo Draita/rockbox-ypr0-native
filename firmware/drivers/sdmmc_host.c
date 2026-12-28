@@ -729,9 +729,24 @@ static int sdmmc_host_cmd_switch_freq(struct sdmmc_host *host, bool hs)
     };
 
     uint32_t function = hs ? 1 : 0;
+    int rc;
+
+#ifdef SDMMC_HOST_CHECK_CARD
+    /* Ask first: bits 415:400 are the access modes that it has */
+    if (hs)
+    {
+        cmd.argument = 0x00fffff0 | function;
+        rc = sdmmc_host_submit_cmd_r1(host, &cmd, 0);
+        if (rc)
+            return rc;
+        if (!(((const uint8_t *)cmd.buffer)[13] & 0x02))
+            return SDMMC_SWITCH_REFUSED;
+    }
+#endif
+
     cmd.argument = 0x80fffff0 | function;
 
-    int rc = sdmmc_host_submit_cmd(host, &cmd, NULL);
+    rc = sdmmc_host_submit_cmd(host, &cmd, NULL);
     if (rc)
         return rc;
 
@@ -1082,6 +1097,9 @@ static int sdmmc_host_sd_device_init(struct sdmmc_host *host)
         else if (rc)
         {
             logf("sdmmc_host_cmd_switch_freq: %d", rc);
+#ifdef SDMMC_HOST_CHECK_CARD
+            host->config.bus_clock_hs = 0;
+#endif
             return rc;
         }
         else
@@ -1135,6 +1153,11 @@ static int sdmmc_host_sd_device_init(struct sdmmc_host *host)
 static int sdmmc_host_device_init(struct sdmmc_host *host)
 {
     int rc;
+#ifdef SDMMC_HOST_CHECK_CARD
+    int tries = 0;
+
+again:
+#endif
 
     /* Initialize bus, common to SD and MMC */
     sdmmc_host_set_controller_bus_width(host, SDMMC_BUS_WIDTH_1BIT);
@@ -1157,6 +1180,18 @@ static int sdmmc_host_device_init(struct sdmmc_host *host)
     else
 #endif
         rc = sdmmc_host_sd_device_init(host);
+
+#ifdef SDMMC_HOST_CHECK_CARD
+    if (!rc)
+        rc = host->ops->check_card(host->controller);
+    if (rc && tries++ < 2 && sdmmc_host_medium_present(host))
+    {
+        /* the host has switched off what did not work */
+        sdmmc_host_release_dc_buffer(host);
+        sdmmc_host_bus_reset(host);
+        goto again;
+    }
+#endif
 
 out:
     if (rc)
@@ -1220,6 +1255,9 @@ static int sdmmc_host_reinit(struct sdmmc_host *host)
 static int sdmmc_host_finish_write(struct sdmmc_host *host)
 {
     long timeout = current_tick + HZ;
+#ifdef SDMMC_HOST_BUSY_POLL
+    long soon = current_tick + 2;
+#endif
     struct sdmmc_host_response resp;
     struct sdmmc_host_command cmd = {
         .command  = SD_SEND_STATUS,
@@ -1239,8 +1277,40 @@ static int sdmmc_host_finish_write(struct sdmmc_host *host)
             return SDMMC_STATUS_OK;
         if (TIME_AFTER(current_tick, timeout))
             return SDMMC_STATUS_TIMEOUT;
+#ifdef SDMMC_HOST_BUSY_POLL
+        /* most are done long before the next tick */
+        if (TIME_BEFORE(current_tick, soon))
+        {
+            udelay(100);
+            yield();
+            continue;
+        }
+#endif
         sleep(1);
     }
+}
+#endif
+
+#if defined(YPR0N_USB) && !defined(BOOTLOADER)
+struct sdmmc_busy_stat sdmmc_busy_stat;
+unsigned long sdmmc_last_word_us;
+
+static void sdmmc_busy_note(uint32_t us)
+{
+    struct sdmmc_busy_stat *s = &sdmmc_busy_stat;
+
+    s->count++;
+    s->total_us += us;
+    if (us > s->longest_us)
+        s->longest_us = us;
+    if (us < 1000)
+        s->under_1ms++;
+    else if (us < 10000)
+        s->under_10ms++;
+    else if (us < 30000)
+        s->under_30ms++;
+    else
+        s->over_30ms++;
 }
 #endif
 
@@ -1460,7 +1530,13 @@ static int sdmmc_host_transfer(struct sdmmc_host *host,
 #ifdef HAVE_GUARDED_WRITES
         if (data_dir == SDMMC_DATA_WRITE)
         {
+#if defined(YPR0N_USB) && !defined(BOOTLOADER)
+            /* from the last word to the card being ready, however it shows */
             rc = sdmmc_host_finish_write(host);
+            sdmmc_busy_note(usec_timer() - sdmmc_last_word_us);
+#else
+            rc = sdmmc_host_finish_write(host);
+#endif
             if (rc)
                 goto fail;
         }
@@ -1573,7 +1649,9 @@ void sd_get_info(IF_MD(int drive,) struct storage_info *info)
     info->sector_size = SD_BLOCK_SIZE;
     info->num_sectors = sdmmc_host_num_sectors(host);
     info->vendor = "Rockbox";
-#if CONFIG_STORAGE == STORAGE(0, SD)
+#ifdef YPR0N_USB_HW
+    info->product = "YP-R0 SD card";    /* what a PC shows */
+#elif CONFIG_STORAGE == STORAGE(0, SD)
     info->product = (IF_MD_DRV(drive) == 0) ? "Internal Storage"
                                             : "SD Card Slot";
 #else   /* Internal storage is not SD */
@@ -1622,6 +1700,9 @@ int sd_read_sectors(IF_MD(int drive,) sector_t start, int count, void* buf)
     struct sdmmc_host *host = sdmmc_sd_hosts[IF_MD_DRV(drive)];
 
     sdmmc_sd_last_activity = current_tick;
+#ifdef YPR0N_BACKGROUND_CHECK
+    sdguard_reads++;
+#endif
 
 #if defined(SAMSUNG_YPR0N) && !defined(BOOTLOADER)
     int rc = sdmmc_host_transfer(host, start, count, buf, SDMMC_DATA_READ);

@@ -14,6 +14,9 @@ supported by the Rockbox project, Samsung or the makers of LightROM.
 - **[Release notes](RELEASE-NOTES.md)**: what works and what doesn't
 - **[Design and safety rules](docs/YPR0-NATIVE.md)**: for developers
 
+**Download: [release 0.2](https://github.com/Draita/rockbox-ypr0/releases/tag/v0.2-experimental)**, in the repository rockbox-ypr0.
+The code here is the source of that release.
+
 The version for the player's own Linux is at [rockbox-ypr0](https://github.com/Draita/rockbox-ypr0).
 
 ## How it starts
@@ -26,18 +29,22 @@ The version for the player's own Linux is at [rockbox-ypr0](https://github.com/D
 If Rockbox doesn't start properly, the start menu opens at the next start. If the menu is damaged,
 LightROM starts.
 
-## What works
+## What works in release 0.2
 | | On the real player | In the emulator |
 |---|---|---|
 | Installing, start menu, starting Rockbox | yes | yes |
-| Playing music | yes, an earlier build | yes |
-| Writing to the SD card | the test write at the start | yes |
-| Playlists, music database, Doom | not confirmed for this build | yes |
+| Playing music | yes | yes |
+| Saving to the SD card | yes | yes |
+| USB as a drive: the PC reads and writes the SD card | included, little tested | yes |
+| USB as a sound card for a PC | yes | yes |
+| Deep sleep, off at first | yes | yes |
+| Processor pauses and variable voltage | yes | yes |
+| Games list, GBA and Game Boy games, saves | not confirmed yet | yes |
+| Doom | not confirmed for this build | yes, an earlier build |
 | Other plugins, radio | not confirmed | partly |
-| USB disk mode | not in this version | no |
-| Sleep mode | **doesn't work yet**, off by default | yes |
 
-Charging is slow (about 50 mA) while this version runs. Charge in LightROM.
+Charging is slow while this version runs, and it is not confirmed that it stops when the battery is full.
+Charge in LightROM, and don't leave the player on the cable unattended in Rockbox.
 
 ## Safety
 - The code has no driver for the internal flash and never writes to it. Only Samsung's own updater
@@ -48,11 +55,14 @@ Charging is slow (about 50 mA) while this version runs. Charge in LightROM.
 - A hardware watchdog restarts the player if it hangs.
 
 ## Build it yourself
-You need `arm-linux-gnueabi-gcc` and `-g++` (12.2, as in Debian 12), `make`, `perl` and `zip`. GitHub builds the
-release the same way, see `.github/workflows/release.yml`. In an empty folder:
+You need `arm-linux-gnueabi-gcc` and `-g++` (12.2, as in Debian 12), `make`, `perl` and `zip`. In an empty folder,
+with the options of release 0.2:
 
     /path/to/this/repo/tools/configure --target=samsungypr0n --type=n --ram=64 --compiler-prefix=arm-linux-gnueabi-
-    make && make zip
+    D="-DYPR0N_USB -DYPR0N_USB_AUDIO -DYPR0N_DEEPSLEEP -DPCM_YPR0N_SDMA -DYPR0N_CPUFREQ -DYPR0N_IDLE_WFI_SAFE -DYPR0N_BUILD=28"
+    make EXTRA_DEFINES="$D" && make EXTRA_DEFINES="$D" zip
+
+Without these options you get a version without USB, deep sleep and the lower speed and voltage.
 
 The start menu: `utils/ypr0tools/startmenu/build.sh <empty folder>` makes `menu.bin`.
 The menu that was tested on the player is the one on the branch `start-menu-0.1`. The one on `main` is

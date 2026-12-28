@@ -45,6 +45,10 @@
 
 #define LOGF_ENABLE
 #include "logf.h"
+#ifdef SAMSUNG_YPR0N
+#include "ramlog.h"
+#include "lcd-target.h"
+#endif
 
 // is there a "best practices" for converting between floats and fixed point?
 // NOTE: SIGNED
@@ -292,6 +296,9 @@ static const struct usb_descriptor_header* const usb_descriptors_list[] =
 #define USB_DESCRIPTORS_LIST_SIZE (sizeof(usb_descriptors_list)/sizeof(usb_descriptors_list[0]))
 
 static int usb_interface; /* first interface */
+#ifdef SAMSUNG_YPR0N
+static int pc_logged;   /* lines about what the PC asks, not for days */
+#endif
 static int usb_as_playback_intf_alt; /* playback streaming interface alternate setting */
 
 static int as_playback_freq_idx; /* audio playback streaming frequency index (in hw_freq_sampr) */
@@ -340,7 +347,11 @@ static struct usb_class_driver_ep_allocation ep_allocs[2] = {
  *
  * Making the executive decision to only export frequencies 44.1k+.
  */
+#ifdef SAMSUNG_YPR0N
+#define NR_BUFFERS      80      /* see LEVEL */
+#else
 #define NR_BUFFERS      32
+#endif
 #define MINIMUM_BUFFERS_QUEUED 16
 /* size of each buffer: must be smaller than 1023 (max isochronous packet size) */
 #define BUFFER_SIZE     1023
@@ -351,9 +362,117 @@ static struct usb_class_driver_ep_allocation ep_allocs[2] = {
 bool alloc_failed = false;
 bool usb_audio_playing = false;
 int tmp_saved_vol;
+/* The slider in the PC is the player's own volume. The range the PC is told does
+ * not depend on the volume the player has at connect: -60 dB up to 0 dB or the
+ * Volume Limit of Rockbox, whichever is lower. */
+#define VOL_MIN_DB        -60
+#define VOL_PROTECT_TICKS (5*HZ)
+/* the volume of the player when the PC connected: after unplugging never louder */
+static int vol_before;
+static bool vol_muted;
+/* the PC may only lower the volume in the first seconds: what it remembers from
+ * another time must not turn up the player by itself */
+static long vol_since;
+/* What the PC asked for (in the player's units, after the limits). A raise goes up
+ * in steps of about VOL_RAMP_DB_PER_S, in a thread of its own: the control request
+ * must not wait for it. A lower value and a mute are at once. */
+#define VOL_RAMP_DB_PER_S 10
+#define VOL_RAMP_TICKS    (HZ/10)
+static int vol_ask;
+/* a key of the player was pressed: a raise is at once */
+static bool vol_direct;
+/* set while a connection is there; the thread stops its ramp when it is not */
+static volatile bool vol_run;
+static volatile bool vol_closed;  /* the sound chip is switched off: no write to it */
+static struct mutex vol_mtx;
+static struct semaphore vol_sem;
+static bool vol_thread_made;
+static long vol_stack[DEFAULT_STACK_SIZE / sizeof(long)];
+
+static int vol_scale(int db)
+{
+    return db * ipow(10, sound_numdecimals(SOUND_VOLUME));
+}
+
+static int vol_min(void)
+{
+    return MAX(vol_scale(VOL_MIN_DB), sound_min(SOUND_VOLUME));
+}
+
+static int vol_max(void)
+{
+    int m = MIN(MIN(vol_scale(0), sound_max(SOUND_VOLUME)), global_settings.volume_limit);
+    return MAX(m, vol_min());
+}
+
+static int vol_clamp(int v)
+{
+    return MAX(vol_min(), MIN(v, vol_max()));
+}
+
+/* the volume asked for, without a mute: the slider of the PC shows this, so it
+ * does not jump back while the volume is still on its way up */
+static int vol_level(void)
+{
+    return vol_muted ? tmp_saved_vol : vol_ask;
+}
+
+static void vol_apply(int v)
+{
+    /* Right before the write. Set from an interrupt too (power off), so there is
+     * no lock: a step which is under way is over long before the sound chip is
+     * closed (audio_ypr0n_close() mutes for 150 ms first). */
+    if(vol_closed)
+        return;
+    global_status.volume = v;
+    setvol();
+}
+
+/* the way up, one step every VOL_RAMP_TICKS, until the volume is what was asked
+ * (or a mute, an unplug or a lower value comes in) */
+static void vol_ramp_thread(void)
+{
+    int step = MAX(vol_scale(VOL_RAMP_DB_PER_S) * VOL_RAMP_TICKS / HZ,
+                   sound_steps(SOUND_VOLUME));
+
+    while(1)
+    {
+        semaphore_wait(&vol_sem, TIMEOUT_BLOCK);
+        bool more = true;
+        while(more)
+        {
+            sleep(VOL_RAMP_TICKS);
+            mutex_lock(&vol_mtx);
+            int cur = sound_current(SOUND_VOLUME);
+            more = vol_run && !vol_muted && cur < vol_ask;
+            if(more)
+            {
+                vol_apply(MIN(cur + step, vol_ask));
+                more = sound_current(SOUND_VOLUME) < vol_ask;
+            }
+            mutex_unlock(&vol_mtx);
+        }
+    }
+}
+
+/* a new value from the PC or the end of a mute: v is the volume asked for. Under
+ * vol_mtx. A raise is gradual, unless a key of the player was pressed. */
+static void vol_go(int v)
+{
+    vol_ask = v;
+    if(v <= sound_current(SOUND_VOLUME) || vol_direct)
+        vol_apply(v);
+    else
+        semaphore_release(&vol_sem);
+}
 
 /* buffers used for usb, queuing and playback */
 static unsigned char *rx_buffer;
+#ifdef USB_ISO_RECV_SLOTS
+#define RX_SLOTS    USB_ISO_RECV_SLOTS
+#else
+#define RX_SLOTS    1
+#endif
 int rx_buffer_handle;
 /* buffer size */
 static int rx_buf_size[NR_BUFFERS]; // only used for debug screen counter now
@@ -400,6 +519,155 @@ int buffers_filled_max_last;
 /* frame drop recording variables */
 static int last_frame = 0;
 static int frames_dropped = 0;
+
+#ifdef SAMSUNG_YPR0N
+/* For one line in the log after each session: what the PC sent, what went
+ * wrong, and how long the work on a packet took at most, in the interrupt */
+static struct
+{
+    unsigned long packets, bad, underflows, overflows, longest;
+    int least, most;    /* packets waiting while it played */
+    int shortest, longest_packet;           /* frames, what the PC made of... */
+    int32_t fb_lowest, fb_highest;          /* ...what it was told, Q16.16 */
+    unsigned long frames, stretched;
+    unsigned long first, last, gap;         /* us, of the packets */
+    unsigned long gaps, gaps_drawing;       /* of 3 ms or more */
+    bool high;          /* speed: without the cable the port doesn't know */
+} session;
+
+/* The feedback only has to make up for the difference between two clocks, some
+ * 100 ppm. With the general code below a Windows PC let the ring run between
+ * empty and full, twice a second: it reacts later or more strongly than that
+ * expects. So slowly, and never far from the real rate: 1/256 frame for each
+ * packet too many, at most 1/20, from a level smoothed over 256 packets. */
+#define LEVEL_ONE   256
+#define FB_MOST     (TO_16DOT16_FIXEDPT(1) / 20)
+static int32_t level;       /* packets waiting, in 1/256 */
+
+/* The mixer takes 12 to 15 packets at once at the start, so begin with more,
+ * to be near LEVEL after it */
+#define START_PACKETS   52
+#define LEVEL           40      /* the USB can stand still for 16 ms or more */
+
+/* If the PC doesn't listen, a packet gets a frame more or less, spread over
+ * all of it, from here until the ring is half full again */
+#define LEVEL_LOW   8
+#define LEVEL_HIGH  70
+static int stretch;         /* -1, 0 or 1 frame */
+
+int usb_audio_get_prebuffering(void);
+
+static int stretch_packet(int16_t *p, int frames)
+{
+    static int16_t in[2 * 256];
+    const int out = frames + stretch;
+
+    if (stretch == 0 || frames < 8 || frames > 255)
+        return frames;
+
+    memcpy(in, p, frames * 4);
+    for (int i = 0; i < out; i++)
+    {
+        int at = i * (frames - 1) * 256 / (out - 1);
+        const int16_t *f = &in[at / 256 * 2];
+        int part = at % 256;
+        for (int c = 0; c < 2; c++)
+            *p++ = part ? f[c] + (f[c + 2] - f[c]) * part / 256 : f[c];
+    }
+    session.stretched++;
+    return out;
+}
+
+static void watch_level(void)
+{
+    int now = usb_audio_get_prebuffering();
+
+    if (playback_audio_underflow)
+    {
+        level = LEVEL * LEVEL_ONE;
+        stretch = 0;
+        return;
+    }
+    level += now - level / LEVEL_ONE;
+    if (now <= LEVEL_LOW && level < (LEVEL_LOW + 4) * LEVEL_ONE)
+        stretch = 1;
+    else if (now >= LEVEL_HIGH && level > (LEVEL_HIGH - 4) * LEVEL_ONE)
+        stretch = -1;
+    else if (stretch * (now - LEVEL) >= 0)
+        stretch = 0;
+}
+
+static int32_t slow_feedback(int32_t base)
+{
+    /* 1/256 packet too many is 1/65536 frame less */
+    int32_t off = level - LEVEL * LEVEL_ONE;
+    int32_t fb = base - MAX(MIN(off, FB_MOST), -FB_MOST);
+
+    session.fb_lowest = MIN(session.fb_lowest, fb);
+    session.fb_highest = MAX(session.fb_highest, fb);
+    return fb;
+}
+
+/* The sound comes up from silence and goes back to it: a jump is a pop */
+#define FADE_FRAMES 1024    /* 23 ms */
+static int faded_in;        /* frames, up to FADE_FRAMES */
+static bool fading_out;     /* only what waits is still played */
+
+/* Frames louder or softer from 0 to FADE_FRAMES, in steps of 1/scale */
+static void fade(int16_t *p, int frames, int from, int step, int scale)
+{
+    for (; frames > 0; frames--, from += step)
+    {
+        int vol = MAX(MIN(from, scale), 0) * 256 / scale;
+        p[0] = p[0] * vol / 256;
+        p[1] = p[1] * vol / 256;
+        p += 2;
+    }
+}
+
+static void fade_in(void *buf, int frames)
+{
+    if (rx_usb_idx == rx_play_idx && playback_audio_underflow)
+        faded_in = 0;
+    if (faded_in >= FADE_FRAMES)
+        return;
+    fade(buf, frames, faded_in, 1, FADE_FRAMES);
+    faded_in += frames;
+}
+
+/* By a thread, before the stream is stopped */
+static void fade_out(void)
+{
+    int oldlevel = disable_irq_save();
+    bool plays = usb_audio_playing && !playback_audio_underflow;
+    if (plays)
+    {
+        int left = 0, i = rx_play_idx;
+        fading_out = true;  /* so no more come in */
+        for (int n = i; n != rx_usb_idx; n = (n + 1) % NR_BUFFERS)
+            left += dsp_buf_size[n] / 4;
+        const int all = left;
+        /* One at a time, that is far quicker than they are played */
+        while (i != rx_usb_idx)
+        {
+            int frames = dsp_buf_size[i] / 4;
+            fade((int16_t *)dsp_buf + i * REAL_DSP_BUF_SIZE / sizeof (*dsp_buf),
+                 frames, left - 1, -1, all);
+            left -= frames;
+            i = (i + 1) % NR_BUFFERS;
+            restore_irq(oldlevel);
+            oldlevel = disable_irq_save();
+        }
+    }
+    restore_irq(oldlevel);
+
+    /* All of the ring, 1 ms each, then what the mixer has */
+    for (int i = 0; plays && i < HZ/10 && !playback_audio_underflow; i++)
+        sleep(1);
+    if (plays)
+        sleep(HZ/50);
+}
+#endif
 
 /* for blocking normal playback */
 static bool usbaudio_active = false;
@@ -520,8 +788,8 @@ int usb_audio_request_buf(void)
     // stop playback first thing
     audio_stop();
 
-    // attempt to allocate the receive buffers
-    rx_buffer_handle = core_alloc(REAL_BUF_SIZE);
+    // attempt to allocate the receive buffers (room to start on a cache line)
+    rx_buffer_handle = core_alloc(RX_SLOTS * REAL_BUF_SIZE + CACHEALIGN_SIZE);
     if (rx_buffer_handle < 0)
     {
         alloc_failed = true;
@@ -534,8 +802,10 @@ int usb_audio_request_buf(void)
         // "pin" the allocation so that the core does not move it in memory
         core_pin(rx_buffer_handle);
 
-        // get the pointer to the actual buffer location
-        rx_buffer = core_get_data(rx_buffer_handle);
+        // get the pointer to the actual buffer location. The USB core writes it
+        // behind the cache's back: it owns whole cache lines, and none is dirty.
+        rx_buffer = (unsigned char *)ALIGN_UP((uintptr_t)core_get_data(rx_buffer_handle), CACHEALIGN_SIZE);
+        commit_discard_dcache_range(rx_buffer, RX_SLOTS * REAL_BUF_SIZE);
     }
 
     dsp_buf_handle = core_alloc(NR_BUFFERS * REAL_DSP_BUF_SIZE);
@@ -632,6 +902,18 @@ static int usb_audio_get_config_descriptor(unsigned char *dest, int max_packet_s
 
     /* endpoints */
     as_iso_audio_out_ep.wMaxPacketSize = 1023;
+#ifdef SAMSUNG_YPR0N
+    /* A PC sets this much aside in each frame when the sound starts. At full
+     * speed 1023 bytes are nearly all it may use, for all devices on the port:
+     * with a mouse and a keyboard there the sound was refused. So what the
+     * highest rate needs, and a frame more for the feedback (USB Audio Data
+     * Formats 1.0, 2.2.1). The feedback has 3 bytes there (USB 2.0, 5.12.4.2). */
+    if (!usb_drv_port_speed())
+        as_iso_audio_out_ep.wMaxPacketSize = ((hw_freq_sampr[0] + 999) / 1000 + 1) *
+            as_playback_format_type_i.bNrChannels *
+            as_playback_format_type_i.bSubframeSize;
+    as_iso_synch_in_ep.wMaxPacketSize = usb_drv_port_speed() ? 4 : 3;
+#endif
     as_iso_audio_out_ep.bEndpointAddress = EP_ISO_OUT;
     as_iso_audio_out_ep.bSynchAddress = EP_ISO_FEEDBACK_IN;
     as_iso_synch_in_ep.bEndpointAddress = EP_ISO_FEEDBACK_IN;
@@ -669,6 +951,10 @@ static void playback_audio_get_more(const void **start, size_t *size)
     if(rx_play_idx == rx_usb_idx)
     {
         logf("usbaudio: playback underflow");
+#ifdef SAMSUNG_YPR0N
+        if (!fading_out)
+            session.underflows++;
+#endif
         playback_audio_underflow = true;
         *start = NULL;
         *size = 0;
@@ -679,11 +965,17 @@ static void playback_audio_get_more(const void **start, size_t *size)
     logf("usbaudio: buf adv");
     *start = dsp_buf + (rx_play_idx * REAL_DSP_BUF_SIZE/sizeof(*dsp_buf));
     *size = dsp_buf_size[rx_play_idx];
+#ifdef SAMSUNG_YPR0N
+    /* The last one: the PC stopped, or the cable is out */
+    if (!fading_out && (rx_play_idx + 1) % NR_BUFFERS == rx_usb_idx)
+        fade((int16_t *)*start, *size / 4, *size / 4 - 1, -1, *size / 4);
+#endif
     rx_play_idx = (rx_play_idx + 1) % NR_BUFFERS;
 
     /* if usb RX buffers had overflowed, we can start to receive again
      * guard against IRQ to avoid race with completion usb completion (although
      * this function is probably running in IRQ context anyway) */
+#ifndef USB_ISO_RECV_SLOTS
     int oldlevel = disable_irq_save();
     if(usb_rx_overflow)
     {
@@ -692,6 +984,7 @@ static void playback_audio_get_more(const void **start, size_t *size)
         usb_drv_recv_nonblocking(EP_ISO_OUT, rx_buffer, BUFFER_SIZE);
     }
     restore_irq(oldlevel);
+#endif
 }
 
 static void usb_audio_start_playback(void)
@@ -710,6 +1003,19 @@ static void usb_audio_start_playback(void)
     // debug screen info - frame drop counter
     frames_dropped = 0;
     last_frame = -1;
+#ifdef SAMSUNG_YPR0N
+    /* Only while it plays. Before the first packet: it takes some 0.5 ms. */
+    trigger_cpu_boost();
+    memset(&session, 0, sizeof (session));
+    fading_out = false;
+    session.least = NR_BUFFERS;
+    session.shortest = 9999;
+    session.fb_lowest = INT32_MAX;
+    session.high = usb_drv_port_speed();
+    lcd_drawn.count = lcd_drawn.longest = 0;
+    level = LEVEL * LEVEL_ONE;
+    stretch = 0;
+#endif
     buffers_filled_min = -1;
     buffers_filled_min_last = -1;
     buffers_filled_max = -1;
@@ -728,16 +1034,46 @@ static void usb_audio_start_playback(void)
     mixer_set_frequency(hw_freq_sampr[as_playback_freq_idx]);
     mixer_channel_set_amplitude(PCM_MIXER_CHAN_USBAUDIO, MIX_AMP_UNITY);
 
+#ifdef USB_ISO_RECV_SLOTS
+    usb_drv_iso_recv_start(EP_ISO_OUT, rx_buffer, REAL_BUF_SIZE, BUFFER_SIZE);
+#else
     usb_drv_recv_nonblocking(EP_ISO_OUT, rx_buffer, BUFFER_SIZE);
+#endif
 }
 
 static void usb_audio_stop_playback(void)
 {
     logf("usbaudio: stop playback");
+#ifdef SAMSUNG_YPR0N
+    fade_out();
+    cancel_cpu_boost();
+#endif
     if(usb_audio_playing)
     {
         mixer_channel_stop(PCM_MIXER_CHAN_USBAUDIO);
         usb_audio_playing = false;
+#ifdef SAMSUNG_YPR0N
+        ramlog_printf("sound card: %lu packets, bad %lu, missed %d, ring %d to "
+                      "%d, empty %lu, full %lu, longest work %lu us",
+                      session.packets, session.bad, frames_dropped,
+                      session.least, session.most, session.underflows,
+                      session.overflows, session.longest);
+        ramlog_printf("sound card: %lu times 3 ms or more without a packet, "
+                      "%lu of them near a drawing; drawn %lu times, %lu us at "
+                      "most", session.gaps, session.gaps_drawing,
+                      lcd_drawn.count, lcd_drawn.longest);
+        if (session.packets)
+            ramlog_printf("sound card: %lu ms, longest without a packet %lu us, "
+                          "%s speed, %lu frames, %d to %d in a packet, asked "
+                          "for %ld to %ld/1000, %lu stretched",
+                          (session.last - session.first) / 1000 + 1, session.gap,
+                          session.high ? "high" : "full",
+                          session.frames, session.shortest,
+                          session.longest_packet,
+                          (long)(((int64_t)session.fb_lowest * 1000) >> 16),
+                          (long)(((int64_t)session.fb_highest * 1000) >> 16),
+                          session.stretched);
+#endif
     }
     send_fb = false;
 }
@@ -768,6 +1104,13 @@ static int usb_audio_set_interface(int intf, int alt)
             return -1;
         }
         usb_as_playback_intf_alt = alt;
+#ifdef SAMSUNG_YPR0N
+        if (pc_logged++ < 60)
+            ramlog_printf("sound card: the PC chose alternate %d, %s speed, "
+                          "packets up to %d", alt,
+                          usb_drv_port_speed() ? "high" : "full",
+                          as_iso_audio_out_ep.wMaxPacketSize);
+#endif
 
         if(usb_as_playback_intf_alt == 1)
             usb_audio_start_playback();
@@ -852,6 +1195,12 @@ static bool usb_audio_as_ctrldata_endpoint_request(struct usb_ctrlrequest* req, 
             logf("usbaudio: SET_CUR sampling freq");
 
             set_playback_sampling_frequency(decode3(reqdata));
+#ifdef SAMSUNG_YPR0N
+            if (pc_logged++ < 60)
+                ramlog_printf("sound card: the PC asks for %lu Hz, gets %lu",
+                              (unsigned long)decode3(reqdata),
+                              hw_freq_sampr[as_playback_freq_idx]);
+#endif
             usb_core_control_response(USB_CONTROL_ACK, NULL, 0);
 
             return true;
@@ -900,20 +1249,26 @@ static bool feature_unit_set_mute(int value, uint8_t cmd)
     if(value == 1)
     {
         logf("usbaudio: mute !");
-        tmp_saved_vol = sound_current(SOUND_VOLUME);
-
-        // setvol does range checking for us!
-        global_status.volume = sound_min(SOUND_VOLUME);
-        setvol();
+        mutex_lock(&vol_mtx);
+        if(!vol_muted)
+        {
+            tmp_saved_vol = vol_ask;
+            vol_muted = true;
+            vol_apply(sound_min(SOUND_VOLUME));
+        }
+        mutex_unlock(&vol_mtx);
         return true;
     }
     else if(value == 0)
     {
         logf("usbaudio: not muted !");
-
-        // setvol does range checking for us!
-        global_status.volume = tmp_saved_vol;
-        setvol();
+        mutex_lock(&vol_mtx);
+        if(vol_muted)
+        {
+            vol_muted = false;
+            vol_go(tmp_saved_vol);  /* from the bottom, the same way up */
+        }
+        mutex_unlock(&vol_mtx);
         return true;
     }
     else
@@ -931,7 +1286,7 @@ static bool feature_unit_get_mute(int *value, uint8_t cmd)
         return false;
     }
 
-    *value = (sound_current(SOUND_VOLUME) == sound_min(SOUND_VOLUME));
+    *value = vol_muted;
     return true;
 }
 
@@ -984,8 +1339,16 @@ static bool feature_unit_set_volume(int value, uint8_t cmd)
 
     // setvol does range checking for us!
     // we cannot guarantee the host will send us a volume within our range
-    global_status.volume = usb_audio_volume_to_db(value, sound_numdecimals(SOUND_VOLUME));
-    setvol();
+    int v = vol_clamp(usb_audio_volume_to_db(value, sound_numdecimals(SOUND_VOLUME)));
+    mutex_lock(&vol_mtx);
+    if(TIME_BEFORE(current_tick, vol_since + VOL_PROTECT_TICKS) && v > vol_level())
+        v = vol_level();
+    if(vol_muted)
+        tmp_saved_vol = v;
+    else
+        vol_go(v);
+    vol_ask = v;
+    mutex_unlock(&vol_mtx);
     return true;
 }
 
@@ -993,9 +1356,9 @@ static bool feature_unit_get_volume(int *value, uint8_t cmd)
 {
     switch(cmd)
     {
-        case USB_AC_CUR_REQ: *value = db_to_usb_audio_volume(sound_current(SOUND_VOLUME), sound_numdecimals(SOUND_VOLUME)); break;
-        case USB_AC_MIN_REQ: *value = db_to_usb_audio_volume(sound_min(SOUND_VOLUME), sound_numdecimals(SOUND_VOLUME)); break;
-        case USB_AC_MAX_REQ: *value = db_to_usb_audio_volume(sound_max(SOUND_VOLUME), sound_numdecimals(SOUND_VOLUME)); break;
+        case USB_AC_CUR_REQ: *value = db_to_usb_audio_volume(vol_clamp(vol_level()), sound_numdecimals(SOUND_VOLUME)); break;
+        case USB_AC_MIN_REQ: *value = db_to_usb_audio_volume(vol_min(), sound_numdecimals(SOUND_VOLUME)); break;
+        case USB_AC_MAX_REQ: *value = db_to_usb_audio_volume(vol_max(), sound_numdecimals(SOUND_VOLUME)); break;
         case USB_AC_RES_REQ: *value = db_to_usb_audio_volume(sound_steps(SOUND_VOLUME), sound_numdecimals(SOUND_VOLUME)); break;
         default:
             logf("usbaudio: feature unit VOLUME doesn't support %s setting", usb_audio_ac_ctl_req_str(cmd));
@@ -1186,7 +1549,20 @@ static int usb_audio_init_connection(void)
 
     usb_as_playback_intf_alt = 0;
     set_playback_sampling_frequency(HW_SAMPR_DEFAULT);
-    tmp_saved_vol = sound_current(SOUND_VOLUME);
+    if(!vol_thread_made)
+    {
+        mutex_init(&vol_mtx);
+        semaphore_init(&vol_sem, 1, 0);
+        create_thread(vol_ramp_thread, vol_stack, sizeof(vol_stack), 0, "usb vol"
+                      IF_PRIO(, PRIORITY_BACKGROUND) IF_COP(, CPU));
+        vol_thread_made = true;
+    }
+    vol_before = tmp_saved_vol = vol_ask = sound_current(SOUND_VOLUME);
+    vol_muted = false;
+    vol_direct = false;
+    vol_closed = false;
+    vol_run = true;
+    vol_since = current_tick;
     usb_audio_playing = false;
     return 0;
 }
@@ -1205,8 +1581,43 @@ static void usb_audio_disconnect(void)
         return;
 
     usb_audio_stop_playback();
+
+    /* the controller may still fill the receive buffer: no more transfers, empty the
+     * endpoints, and only then give the memory back */
+    int oldlevel = disable_irq_save();
+    usb_rx_overflow = false;
+    usb_as_playback_intf_alt = 0;
+    usb_drv_reset_endpoint(EP_ISO_OUT, false);
+    usb_drv_reset_endpoint(EP_ISO_FEEDBACK_IN, true);
+    restore_irq(oldlevel);
+
     usb_audio_free_buf();
     usbaudio_active = false;
+
+    /* the volume stays as it was set, never louder than before the PC connected;
+     * a mute is undone */
+    mutex_lock(&vol_mtx);
+    vol_run = false;    /* the thread stops where the volume is */
+    int v = MIN(vol_muted ? tmp_saved_vol : sound_current(SOUND_VOLUME), vol_before);
+    vol_muted = false;
+    vol_apply(v);
+    mutex_unlock(&vol_mtx);
+}
+
+/* The player is switched off or goes to sleep: nothing may touch the volume
+ * (setvol() unmutes the amplifier) after audiohw_close(). Until the next
+ * connect. */
+void usb_audio_stop_ramp(void)
+{
+    /* No mutex: this may be an interrupt (power_off() from no_press_tick()) */
+    vol_closed = true;
+    vol_run = false;
+}
+
+void usb_audio_user_active(void)
+{
+    vol_since = current_tick - VOL_PROTECT_TICKS;
+    vol_direct = true;
 }
 
 bool usb_audio_get_active(void)
@@ -1229,6 +1640,9 @@ bool prebuffering_done(void)
 {
     /* restart audio if at least MINIMUM_BUFFERS_QUEUED buffers are filled */
     int diff = (rx_usb_idx - rx_play_idx + NR_BUFFERS) % NR_BUFFERS;
+#ifdef SAMSUNG_YPR0N
+    return diff >= START_PACKETS;
+#endif
     return diff >= MINIMUM_BUFFERS_QUEUED;
 }
 
@@ -1320,16 +1734,54 @@ static bool usb_audio_fast_transfer_complete(int ep, int dir, int status, int le
         }
 
         logf("usbaudio: frame: %d bytes: %d", usb_drv_get_frame_number(), length);
+#ifdef SAMSUNG_YPR0N
+        unsigned long began = usec_timer();
+        if (session.packets++ == 0)
+            session.first = began;
+        else
+        {
+            unsigned long gap = began - session.last;
+            session.gap = MAX(session.gap, gap);
+            if (gap >= 3000)
+            {
+                session.gaps++;
+                if (lcd_drawn.now || began - lcd_drawn.end < gap + 20000)
+                    session.gaps_drawing++;
+            }
+        }
+        session.last = began;
         if (status != 0 || length == 0)
+            session.bad++;
+#endif
+        bool drop = status != 0 || length == 0;
+#ifdef SAMSUNG_YPR0N
+        drop = drop || fading_out;
+#endif
+        if (drop)
         {
             /* Nothing usable was received. Drop it, but keep receiving:
              * returning without re-arming the endpoint stops reception
              * until the stream is restarted. */
+#ifndef USB_ISO_RECV_SLOTS
             int oldlevel = disable_irq_save();
             usb_drv_recv_nonblocking(EP_ISO_OUT, rx_buffer, BUFFER_SIZE);
             restore_irq(oldlevel);
+#endif
             return true;
         }
+
+#ifdef USB_ISO_RECV_SLOTS
+        unsigned char *rx_buffer = usb_drv_iso_buffer();
+
+        /* Full: this packet is lost, the next ones come all the same */
+        if (((rx_usb_idx + 1) % NR_BUFFERS) == rx_play_idx)
+        {
+            session.overflows++;
+            return true;
+        }
+#endif
+        /* the core has just written the buffer: drop what the cache has of it */
+        discard_dcache_range(rx_buffer, REAL_BUF_SIZE);
 
         /* store length, queue buffer */
         rx_buf_size[rx_usb_idx] = length;
@@ -1350,13 +1802,29 @@ static bool usb_audio_fast_transfer_complete(int ep, int dir, int status, int le
 
         dsp_process(dsp, &src, &dst, false);
         dsp_buf_size[rx_usb_idx] = dst.remcount * 2 * sizeof(*dsp_buf); // need value in bytes
+#ifdef SAMSUNG_YPR0N
+        session.frames += length / 4;
+        session.shortest = MIN(session.shortest, length / 4);
+        session.longest_packet = MAX(session.longest_packet, length / 4);
+        watch_level();
+        int16_t *out = (int16_t *)dsp_buf +
+                       rx_usb_idx * REAL_DSP_BUF_SIZE / sizeof (*dsp_buf);
+        int frames = stretch_packet(out, dst.remcount);
+        fade_in(out, frames);
+        dsp_buf_size[rx_usb_idx] = frames * 4;
+#endif
 
         rx_usb_idx = (rx_usb_idx + 1) % NR_BUFFERS;
 
         /* guard against IRQ to avoid race with completion audio completion */
         int oldlevel = disable_irq_save();
-        /* setup a new transaction except if we ran out of buffers */
-        if(rx_usb_idx != rx_play_idx)
+        /* setup a new transaction except if we ran out of buffers. The slot
+         * before rx_play_idx is still being played, so it stays free: that
+         * also keeps a full ring apart from an empty one (rx_usb_idx ==
+         * rx_play_idx), which playback_audio_get_more() took for underflow
+         * and never recovered from. */
+#ifndef USB_ISO_RECV_SLOTS
+        if(((rx_usb_idx + 1) % NR_BUFFERS) != rx_play_idx)
         {
             logf("usbaudio: new transaction");
             usb_drv_recv_nonblocking(EP_ISO_OUT, rx_buffer, BUFFER_SIZE);
@@ -1364,10 +1832,18 @@ static bool usb_audio_fast_transfer_complete(int ep, int dir, int status, int le
         else
         {
             logf("usbaudio: rx overflow");
+#ifdef SAMSUNG_YPR0N
+            session.overflows++;
+#endif
             usb_rx_overflow = true;
         }
+#endif
         /* if audio underflowed and prebuffering is done, restart audio */
-        if(playback_audio_underflow && prebuffering_done())
+        if(playback_audio_underflow && prebuffering_done()
+#ifdef SAMSUNG_YPR0N
+           && !fading_out
+#endif
+          )
         {
             logf("usbaudio: prebuffering done");
             playback_audio_underflow = false;
@@ -1378,6 +1854,14 @@ static bool usb_audio_fast_transfer_complete(int ep, int dir, int status, int le
             mixer_channel_play_data(PCM_MIXER_CHAN_USBAUDIO, &cbs, NULL, 0);
         }
         restore_irq(oldlevel);
+#ifdef SAMSUNG_YPR0N
+        if (!playback_audio_underflow && !fading_out)
+        {
+            session.least = MIN(session.least, usb_audio_get_prebuffering());
+            session.most = MAX(session.most, usb_audio_get_prebuffering());
+        }
+        session.longest = MAX(session.longest, usec_timer() - began);
+#endif
         retval =  true;
     }
     else
@@ -1419,6 +1903,9 @@ static bool usb_audio_fast_transfer_complete(int ep, int dir, int status, int le
             samples_fb = samples_fb > (samples_base + TO_16DOT16_FIXEDPT(1)) ? samples_base + TO_16DOT16_FIXEDPT(1) : samples_fb;
             samples_fb = samples_fb < (samples_base - TO_16DOT16_FIXEDPT(1)) ? samples_base - TO_16DOT16_FIXEDPT(1) : samples_fb;
 
+#ifdef SAMSUNG_YPR0N
+            samples_fb = slow_feedback(samples_base);
+#endif
             encodeFBfixedpt(sendFf, samples_fb, usb_drv_port_speed());
             logf("usbaudio: frame %d fbval 0x%02X%02X%02X%02X", usb_drv_get_frame_number(), sendFf[3], sendFf[2], sendFf[1], sendFf[0]);
             usb_drv_send_nonblocking(EP_ISO_FEEDBACK_IN, sendFf, usb_drv_port_speed()?4:3);
@@ -1465,7 +1952,11 @@ static bool usb_audio_fast_transfer_complete(int ep, int dir, int status, int le
 }
 
 struct usb_class_driver usb_cdrv_audio = {
+#ifdef YPR0N_USB_AUDIO
+    .needs_exclusive_storage = true,  /* the USB screen, with the volume; the card stays here */
+#else
     .needs_exclusive_storage = false,
+#endif
     .needs_cpu_boost = false,
     .config = 1,
     .ep_allocs_size = ARRAYLEN(ep_allocs),

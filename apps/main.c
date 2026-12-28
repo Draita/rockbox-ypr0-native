@@ -201,6 +201,10 @@ static void boot_log_write(void)
 #endif
 
 static void init(void);
+#ifdef YPR0N_BACKGROUND_CHECK
+static bool status_save_later, player_name_later;
+static void write_player_name(void);
+#endif
 /* main(), and various functions called by main() and init() may be
  * be INIT_ATTR. These functions must not be called after the final call
  * to root_menu() at the end of main()
@@ -246,6 +250,15 @@ int main(void)
 
 #if !defined(BOOTLOADER)
     allocate_playback_log();
+#ifdef YPR0N_BACKGROUND_CHECK
+    if (!file_exists(ROCKBOX_DIR"/playername.txt"))
+    {
+        if (sdguard_on_nowait())
+            write_player_name();
+        else
+            player_name_later = true;
+    }
+#else
     if (!file_exists(ROCKBOX_DIR"/playername.txt"))
     {
         int fd = open(ROCKBOX_DIR"/playername.txt", O_CREAT|O_WRONLY|O_TRUNC, 0666);
@@ -255,6 +268,7 @@ int main(void)
             close(fd);
         }
     }
+#endif
 #endif
 
 #ifdef AUTOROCK
@@ -288,7 +302,16 @@ int main(void)
      * see definition of INIT_ATTR in config.h */
     BOOT_MARK("menus");
     BOOT_LOG_WRITE();
+#ifdef YPR0N_BACKGROUND_CHECK
+    sdguard_init_done();    /* from here the check reads as fast as it can */
+#endif
     CHART(">root_menu");
+#ifdef SAMSUNG_YPR0N
+    start_menu_next();
+#endif
+#ifdef HAVE_NAND_PRESENT
+    nand_open_background();     /* the menu comes first, then the flash */
+#endif
     root_menu();
 }
 
@@ -336,6 +359,20 @@ int show_logo_boot( void )
     return 0;
 }
 
+#ifdef YPR0N_BACKGROUND_CHECK
+/* What init() writes if there is anything to write waits for the check of the
+ * card: not in init(), then, but when SYS_WRITES_CHECKED comes */
+static void write_player_name(void)
+{
+    int fd = open(ROCKBOX_DIR"/playername.txt", O_CREAT|O_WRONLY|O_TRUNC, 0666);
+    if (fd >= 0)
+    {
+        fdprintf(fd, "%s", MODEL_NAME);
+        close(fd);
+    }
+}
+#endif
+
 #ifdef HAVE_DIRCACHE
 static int INIT_ATTR init_dircache(bool preinit)
 {
@@ -375,6 +412,11 @@ static int INIT_ATTR init_dircache(bool preinit)
             struct dircache_info info;
             dircache_get_info(&info);
             global_status.dircache_size = info.size;
+#ifdef YPR0N_BACKGROUND_CHECK
+            if (!sdguard_on_nowait())
+                status_save_later = true;
+            else
+#endif
             status_save(true);
         }
         /* else don't wait or already enabled by load */
@@ -517,16 +559,51 @@ static void init(void)
 #ifdef SAMSUNG_YPR0N
 #include "ascodec-target.h"
 #include "crash-ypr0n.h"
+#include "ata_idle_notify.h"
 #endif
 
 #ifdef HAVE_GUARDED_WRITES
 #include "guarded_writes.h"
 #include "sd-target.h"
 
+#ifdef YPR0N_IDLE_WFI_SAFE
+/* Once the card can be written: at the start, or after the check */
+static void save_cpu_pauses(void)
+{
+    if (!sdguard_on_nowait())
+        return;
+    if (cpu_pauses_to_save())
+    {
+        settings_save();
+        call_storage_idle_notifys(true);    /* not later: now */
+    }
+    cpu_pauses_file();
+}
+#endif
+
+static long check_since;        /* on the screen, 0: not there */
+
 void sdguard_progress(void)
 {
     static int count;
+    static int shown;
+#ifdef YPR0N_BACKGROUND_CHECK
+    /* The check in its own thread: no feeding, a main thread which hangs
+     * must be seen. It yields every time, music and menu go first. */
+    if (sdguard_background())
+    {
+        yield();
+        return;
+    }
+#endif
     wdt_feed();
+    int seconds = check_since ? (current_tick - check_since) / HZ : 0;
+    if (seconds >= 5 && seconds != shown)
+    {
+        shown = seconds;
+        lcd_putsf(0, 2, "%d seconds", seconds);
+        lcd_update();
+    }
     if (++count % 16 == 0)
         yield();
 }
@@ -537,18 +614,119 @@ void sdguard_stopped(void)
     button_queue_post(SYS_WRITES_OFF, (intptr_t)sdguard_stop_reason());
 }
 
+#ifdef YPR0N_USB_HW
+bool sdguard_allowed(void)
+{
+    return file_exists(ROCKBOX_DIR "/allow-writes");
+}
+#endif
+
+#ifdef YPR0N_FAST_START
+/* The radio and the sound chip take 0.6 s to start, nearly all of it waiting.
+ * The card can be read meanwhile. Off: the first version with this froze on the
+ * player, and it is not known if this had to do with it. */
+static void sound_start_thread(void) INIT_ATTR;
+static void sound_start_thread(void)
+{
+    radio_init();
+    pcm_init();
+}
+
+/* The thread to wait for before anything uses the two, or 0 */
+static unsigned int INIT_ATTR sound_start(void)
+{
+    static uint32_t stack[(DEFAULT_STACK_SIZE + 0x800) / sizeof (uint32_t)];
+    unsigned int id = create_thread(sound_start_thread, stack, sizeof (stack), 0,
+                                    "sound start"
+                                    IF_PRIO(, PRIORITY_USER_INTERFACE)
+                                    IF_COP(, CPU));
+    if (!id)
+        sound_start_thread();
+    return id;
+}
+#endif
+
+#ifdef YPR0N_BACKGROUND_CHECK
+/* what didn't work, for who looks into it. After the check: it writes. */
+static void write_trouble_file(void)
+{
+    int fd = -1;
+    for (int i = 0; i < SD_WRITE_WAYS; i++)
+    {
+        char text[60];
+        if (!sd_ypr0n_write_trouble(i, text, sizeof(text)))
+            continue;
+        if (fd < 0)
+            fd = open(ROCKBOX_DIR "/sd-write.txt",
+                      O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd >= 0)
+            fdprintf(fd, "%s\n", text);
+    }
+    if (fd >= 0)
+        close(fd);
+}
+
+/* SYS_WRITES_CHECKED, in the main thread: the check is over */
+void sdguard_checked(void)
+{
+    static bool done;
+
+    /* Also asked for after USB, which swallows the event; only once */
+    if (done || !sdguard_check_over())
+        return;
+    done = true;
+    sdguard_reclaim();
+    crash_log_checked();
+    /* Not sdguard_on(): the answer is no for as long as the check is on */
+    if (sdguard_on_nowait())
+    {
+        write_trouble_file();
+#ifdef YPR0N_USB_HW
+        usb_ypr0n_save_clocks();    /* init() could not wait for the check */
+#endif
+        playlist_check_done();
+        if (status_save_later)
+            status_save(true);
+        if (player_name_later)
+            write_player_name();
+        settings_rename_temps();
+#ifdef YPR0N_IDLE_WFI_SAFE
+        save_cpu_pauses();
+#endif
+    }
+    status_save_later = player_name_later = false;
+}
+#endif
+
 /* Saving is for those who ask for it, on a card without any errors */
 static void INIT_ATTR allow_writes(void)
 {
     if (!file_exists(ROCKBOX_DIR "/allow-writes"))
         return;
 
+#ifdef YPR0N_BACKGROUND_CHECK
+    /* The memory now, the check in a thread: the menu comes up meanwhile.
+     * If it says no, SYS_WRITES_OFF tells why, as at any other time. */
+    if (!sdguard_begin())
+        sdguard_launch();
+    return;
+#endif
     lcd_clear_display();
     lcd_puts(0, 1, "Checking the card...");
     lcd_update();
 
+    check_since = current_tick;
     const char *why = sdguard_start();
-    if (why)
+    check_since = 0;
+    if (why == sdguard_slow)
+    {
+        lcd_clear_display();
+        lcd_puts(0, 1, "The SD card answers slowly.");
+        lcd_puts(0, 2, "Nothing will be saved.");
+        lcd_update();
+        sleep(5*HZ);
+    }
+    else if (why)
     {
         lcd_clear_display();
         lcd_puts(0, 1, "Settings can't be saved:");
@@ -675,11 +853,14 @@ static void init(void)
 #endif
 
 #if CONFIG_RTC
+    CHART(">rtc_init");
     rtc_init();
 #endif
 
+    CHART(">adc_init");
     adc_init();
 
+    CHART(">usb_init");
     usb_init();
 #if CONFIG_USBOTG == USBOTG_ISP1362
     isp1362_init();
@@ -687,18 +868,24 @@ static void init(void)
     m5636_init();
 #endif
 
+    CHART(">backlight_init");
     backlight_init();
 
+    CHART(">button_init");
     button_init();
 
     /* Don't initialize power management here if it could incorrectly
      * measure battery voltage, and it's not needed for charging. */
 #if !defined(NEED_ATA_POWER_BATT_MEASURE) || \
     (CONFIG_CHARGING > CHARGING_MONITOR)
+    CHART(">powermgmt_init");
     powermgmt_init();
 #endif
 
-#if CONFIG_TUNER
+#ifdef YPR0N_FAST_START
+    unsigned int sound_id = sound_start();
+#elif CONFIG_TUNER
+    CHART(">radio_init");
     radio_init();
 #endif
     prng_init();  /* After RTC */
@@ -731,6 +918,9 @@ static void init(void)
         lcd_putsf(0, 1, "Disk error: %d", rc);
         lcd_puts(0, 3, "Press button to debug");
         lcd_update();
+#ifdef SAMSUNG_YPR0N
+        start_end();
+#endif
         while(!(button_get(true) & BUTTON_REL)); /* DO NOT CHANGE TO ACTION SYSTEM */
 #ifdef HAVE_DBG_PORTS
         dbg_ports();
@@ -780,6 +970,12 @@ static void init(void)
         CHART(">disk_mount_all");
         rc = disk_mount_all();
         CHART("<disk_mount_all");
+#ifdef HAVE_DRIVE_VOLUME_RANGES
+        /* Only the card counts: that Rockbox can go on without it is not for
+         * the other drive to say */
+        if (volume_drive(0) < 0)
+            rc = 0;
+#endif
         if (rc<=0)
         {
             int line=0;
@@ -819,6 +1015,9 @@ static void init(void)
 #endif
 
 #ifndef USB_NONE
+#ifdef SAMSUNG_YPR0N
+            start_end();
+#endif
             usb_start_monitoring();
             while(button_get(true) != SYS_USB_CONNECTED) {};
             gui_usb_screen_run(true, button_get_data());
@@ -840,14 +1039,32 @@ static void init(void)
         }
     }
 
+#ifndef YPR0N_FAST_START
+    CHART(">pcm_init");
     pcm_init();
+#endif
     dsp_init();
 
+#if defined(YPR0N_FAST_START) && defined(YPR0N_BACKGROUND_CHECK)
+    /* Radio and sound are up before the thread of the check reads the card */
+    if (sound_id)
+        thread_wait(sound_id);
+    sound_id = 0;
+#endif
 #ifdef HAVE_GUARDED_WRITES
+    CHART(">allow_writes");
     allow_writes();
 #endif
+#ifdef YPR0N_FAST_START
+    if (sound_id)
+        thread_wait(sound_id);
+#endif
 #ifdef SAMSUNG_YPR0N
+    CHART(">crash_report");
     crash_report();     /* if the last run ended in one */
+#endif
+#ifdef YPR0N_USB_HW
+    usb_ypr0n_save_clocks();
 #endif
 
     CHART(">settings_load");
@@ -947,6 +1164,9 @@ static void init(void)
     CHART("<settings_apply_skins");
     settings_apply_skins();
     CHART(">settings_apply_skins");
+#ifdef YPR0N_IDLE_WFI_SAFE
+    save_cpu_pauses();
+#endif
 }
 
 #ifdef CPU_PP
